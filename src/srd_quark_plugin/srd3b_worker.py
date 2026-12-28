@@ -7,24 +7,19 @@ with optional cross-config ``block_ldl`` caching and deterministic key ordering.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import math
-import queue
 import threading
-import time
-from dataclasses import dataclass, field, replace as dc_replace
+from dataclasses import dataclass, replace as dc_replace
 from typing import (
     Any,
     Callable,
     Dict,
-    Hashable,
     Iterable,
     List,
     Mapping,
     Optional,
     Sequence,
     Tuple,
-    TypeVar,
 )
 
 import numpy as np
@@ -48,6 +43,12 @@ from .srd3b import (
     load_srd3b_lib,
     pack_srd3b_soa_tiles,
 )
+from .worker import (
+    WorkStealingStats,
+    dispatch_work_stealing,
+    resolve_worker_devices,
+    warmup_gpu_blas,
+)
 
 __all__ = [
     "ALLOWED_SRD3B_OVERRIDE_KEYS",
@@ -61,11 +62,8 @@ __all__ = [
     "parallel_quantize_srd3b_modules",
     "quantize_srd3b_module_on_device",
     "resolve_worker_devices",
+    "warmup_gpu_blas",
 ]
-
-KeyT = TypeVar("KeyT", bound=Hashable)
-ItemT = TypeVar("ItemT")
-ResultT = TypeVar("ResultT")
 
 DEFAULT_COL_PARALLEL_MODS: frozenset[str] = frozenset(
     {
@@ -230,25 +228,6 @@ class PackedSRD3BModule:
     row_perm: np.ndarray          # [N] int32 (perm -> orig)
 
 
-@dataclass
-class WorkStealingStats:
-    """Per-worker timing and load-balance telemetry."""
-
-    total_tasks: int
-    wall_seconds: float
-    tasks_per_device: Dict[str, int] = field(default_factory=dict)
-    busy_seconds_per_device: Dict[str, float] = field(default_factory=dict)
-
-    @property
-    def load_balance_ratio(self) -> float:
-        """``max_busy / mean_busy`` across active devices (1.0 is ideal)."""
-        vals = [v for v in self.busy_seconds_per_device.values() if v > 0.0]
-        if not vals:
-            return 1.0
-        mean_v = sum(vals) / float(len(vals))
-        return max(vals) / mean_v if mean_v > 0.0 else 1.0
-
-
 class StreamLDLCache:
     """Thread-safe host-RAM cache of ``(L, d_diag)`` keyed by ``(layer_idx, stream, damp, math_mode)``.
 
@@ -320,121 +299,6 @@ class StreamLDLCache:
         with self._lock:
             self._store.clear()
             self._key_locks.clear()
-
-
-def resolve_worker_devices(
-    devices: Optional[Sequence[torch.device | str | int]] = None,
-) -> List[torch.device]:
-    """Normalize explicit worker device list or default to all visible GPUs (or CPU)."""
-    if devices is not None:
-        resolved: List[torch.device] = []
-        for d in devices:
-            if isinstance(d, int):
-                resolved.append(torch.device(f"cuda:{d}"))
-            else:
-                resolved.append(torch.device(d))
-        if not resolved:
-            raise ValueError("devices must be non-empty when explicitly provided")
-        return resolved
-
-    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-        return [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
-    return [torch.device("cpu")]
-
-
-def dispatch_work_stealing(
-    tasks: Sequence[Tuple[KeyT, ItemT]],
-    worker_fn: Callable[[ItemT, torch.device], ResultT],
-    *,
-    devices: Optional[Sequence[torch.device | str | int]] = None,
-    cost_fn: Optional[Callable[[ItemT], float]] = None,
-    on_task_done: Optional[Callable[[KeyT, torch.device, float], None]] = None,
-) -> Tuple[Dict[KeyT, ResultT], WorkStealingStats]:
-    """Execute ``tasks`` across ``devices`` using LPT work-stealing.
-
-    Guarantees:
-      * Workers pull dynamically from a shared queue whenever idle, eliminating
-        static ``device_map`` imbalance.
-      * When ``cost_fn`` is supplied, tasks are enqueued in descending cost order
-        (Longest-Processing-Time-First) to minimize tail stragglers.
-      * Returned ``dict`` preserves the exact input ``tasks`` key order regardless
-        of completion order.
-      * Any exception cancels remaining queued work and re-raises cleanly.
-    """
-    dev_list = resolve_worker_devices(devices)
-    if not tasks:
-        return {}, WorkStealingStats(
-            total_tasks=0,
-            wall_seconds=0.0,
-            tasks_per_device={str(d): 0 for d in dev_list},
-            busy_seconds_per_device={str(d): 0.0 for d in dev_list},
-        )
-
-    indexed: List[Tuple[int, KeyT, ItemT]] = [(i, k, item) for i, (k, item) in enumerate(tasks)]
-    if cost_fn is not None:
-        # Descending cost; tie-break by original index for deterministic dispatch order.
-        indexed.sort(key=lambda t: (-float(cost_fn(t[2])), t[0]))
-
-    q: "queue.Queue[Tuple[KeyT, ItemT]]" = queue.Queue()
-    for _, k, item in indexed:
-        q.put((k, item))
-
-    cancel = threading.Event()
-    results_lock = threading.Lock()
-    raw_results: Dict[KeyT, ResultT] = {}
-    tasks_per_dev: Dict[str, int] = {str(d): 0 for d in dev_list}
-    busy_per_dev: Dict[str, float] = {str(d): 0.0 for d in dev_list}
-
-    def _run_worker(dev: torch.device) -> None:
-        dev_key = str(dev)
-        if dev.type == "cuda":
-            torch.cuda.set_device(dev)
-        while not cancel.is_set():
-            try:
-                key, item = q.get_nowait()
-            except queue.Empty:
-                break
-            t_start = time.perf_counter()
-            try:
-                res = worker_fn(item, dev)
-            except BaseException:
-                cancel.set()
-                raise
-            finally:
-                q.task_done()
-            dt = time.perf_counter() - t_start
-            with results_lock:
-                raw_results[key] = res
-                tasks_per_dev[dev_key] += 1
-                busy_per_dev[dev_key] += dt
-            if on_task_done is not None:
-                on_task_done(key, dev, dt)
-
-    t0 = time.perf_counter()
-    if len(dev_list) == 1:
-        _run_worker(dev_list[0])
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(dev_list)) as ex:
-            futs = [ex.submit(_run_worker, d) for d in dev_list]
-            first_exc: Optional[BaseException] = None
-            for f in futs:
-                try:
-                    f.result()
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
-            if first_exc is not None:
-                raise first_exc
-
-    wall = time.perf_counter() - t0
-    ordered_results: Dict[KeyT, ResultT] = {k: raw_results[k] for k, _ in tasks}
-    stats = WorkStealingStats(
-        total_tasks=len(tasks),
-        wall_seconds=wall,
-        tasks_per_device=tasks_per_dev,
-        busy_seconds_per_device=busy_per_dev,
-    )
-    return ordered_results, stats
 
 
 def _get_submodule(root: nn.Module, dotted_name: str) -> nn.Module:
@@ -663,17 +527,8 @@ def parallel_quantize_srd3b_modules(
         if isinstance(tp_u16, torch.Tensor)
         else torch.from_numpy(np.ascontiguousarray(tp_u16).copy())
     )
-    tp_by_dev: Dict[str, torch.Tensor] = {}
-    for d in dev_list:
-        if d.type == "cuda":
-            # Warm up rocBLAS/hipBLASLt handles on the main thread before multi-GPU worker threads start.
-            with torch.cuda.device(d):
-                z32 = torch.zeros((4, 4), dtype=torch.float32, device=d)
-                _ = torch.mm(z32, z32)
-                z64 = torch.zeros((4, 4), dtype=torch.float64, device=d)
-                _ = torch.mm(z64, z64)
-                torch.cuda.synchronize(d)
-        tp_by_dev[str(d)] = tp_cpu.to(device=d)
+    warmup_gpu_blas(dev_list)
+    tp_by_dev: Dict[str, torch.Tensor] = {str(d): tp_cpu.to(device=d) for d in dev_list}
 
     cache = ldl_cache if ldl_cache is not None else StreamLDLCache()
     col_par_set = frozenset(col_parallel_mods)

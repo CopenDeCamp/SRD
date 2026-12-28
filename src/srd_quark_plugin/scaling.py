@@ -58,6 +58,7 @@ from .sensitivity import (
     compute_yaqa_row_score,
     is_degenerate_sensitivity,
 )
+from .worker import warmup_gpu_blas
 
 __all__ = [
     "DeviceQuantContext",
@@ -102,8 +103,10 @@ def build_device_quant_contexts(
     needed_k_grids = sorted({int(FAST_ENCODER_PRESETS[p]["k_grid"]) for p in presets})
 
     contexts: Dict[torch.device, DeviceQuantContext] = {}
-    for raw_dev in devices:
-        dev = torch.device(raw_dev)
+    resolved_devs = [torch.device(raw_dev) for raw_dev in devices]
+    # Pre-initialize rocBLAS/hipBLASLt handles on the main thread before multi-GPU workers start.
+    warmup_gpu_blas(resolved_devs)
+    for dev in resolved_devs:
         if dev in contexts:
             continue
         if dev.type == "cuda":

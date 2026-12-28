@@ -230,11 +230,19 @@ from .srd3b_worker import (
     PackedSRD3BModule,
     SRD3BQuantSpec,
     StreamLDLCache,
-    WorkStealingStats,
-    dispatch_work_stealing,
     parallel_quantize_srd3b_modules,
     quantize_srd3b_module_on_device,
+)
+from .srd4b_worker import (
+    SRD4BQuantSpec,
+    parallel_quantize_srd4b_modules,
+    select_srd4b_target_linears,
+)
+from .worker import (
+    WorkStealingStats,
+    dispatch_work_stealing,
     resolve_worker_devices,
+    warmup_gpu_blas,
 )
 from .streaming import (
     MOE_DEFAULT_EXCLUDE_PATTERNS,
@@ -407,18 +415,24 @@ __all__ = [
     "unpack_t_nibble_u16",
     "wmma_gemm_srd3b_fused",
     "wmma_gemm_srd3b_i32",
-    # Multi-GPU work-stealing SRD-3b quantization worker
+    # Generic multi-GPU LPT work-stealing substrate (shared across SRD-4b & SRD-3b)
+    "WorkStealingStats",
+    "dispatch_work_stealing",
+    "resolve_worker_devices",
+    "warmup_gpu_blas",
+    # SRD-4b quantization worker
+    "SRD4BQuantSpec",
+    "parallel_quantize_srd4b_modules",
+    "select_srd4b_target_linears",
+    # SRD-3b quantization worker
     "ALLOWED_SRD3B_OVERRIDE_KEYS",
     "DEFAULT_COL_PARALLEL_MODS",
     "DEFAULT_MOD_TO_STREAM",
     "PackedSRD3BModule",
     "SRD3BQuantSpec",
     "StreamLDLCache",
-    "WorkStealingStats",
-    "dispatch_work_stealing",
     "parallel_quantize_srd3b_modules",
     "quantize_srd3b_module_on_device",
-    "resolve_worker_devices",
     # Ordered numeric contract & compiled backends (+ opt-in order-relaxed helpers)
     "VALID_MATH_MODES",
     "Blocked",
