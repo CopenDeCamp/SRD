@@ -2,13 +2,24 @@
 
 ## 1. 背景と設計方針
 
-Qwen3.8 27B における実測 A/B ベンチマークから、4 bpw クラスの **W4A8（`v_wmma_i32_16x16x16_iu8`）** では以下のハードウェア物理壁が明確になった。
+従来の 4 bpw クラス **W4A8（`v_wmma_i32_16x16x16_iu8`）** 実測 A/B ベンチマークから、以下のハードウェア物理壁が明確になった。
 
 * **小バッチ（Decode `M=1..16`）**：4 bpw の GDDR6 帯域律速となり、EXL3-INT8（`6.000 inst/w`）と SRD-4b（`2.125 inst/w`）の復号差がメモリ待ちの裏に隠れる。
 * **超大バッチ（Prefill `8192×2`）**：`MT` タイルでの `B` 再利用により両者とも `iu8` WMMA の演算天井に張り付き、E2E 差は ~2% に収束する。
-* **品質基準**：PTQ のみの EXL3-INT8 で実運用 **Top-1 一致率 ~95%**（`FP8 K128N128` で ~97%）を達成しており、主力モデルではこの品質ラインを大きく割り込めない。
+* **品質基準**：PTQ のみの 4-bit 量子化で実運用 **Top-1 一致率 ~95%**（`FP8 K128N128` で ~97%）を達成しており、主力モデルではこの品質ラインを大きく割り込めない。
 
-この壁を破りつつ 95% 級の品質を死守するため、本仕様では **「`gfx1201` の `v_wmma_i32_16x16x32_iu4`（`iu8` 比 2 倍理論 TOPS）を、誤差蓄積の少ない中盤〜後半層に部分適用するハイブリッド構成」** を採用し、`softm-infer`（SQ 3/4/6 凍結仕様）の実戦知見および 3-bit 机上検証の結果を統合する。
+この壁を破りつつ 95% 級の品質を死守するため、本仕様では **「`gfx1201` の `v_wmma_i32_16x16x32_iu4`（`iu8` 比 2 倍理論 TOPS）を、誤差蓄積の少ない中盤〜後半層に部分適用するハイブリッド構成」** を **`models/meta-models/Muse-Glimmer-1.5-30B`** 向けに設計・実装する。
+
+### 対象モデル構成（`Muse-Glimmer-1.5-30B`）
+
+* **アーキテクチャ**：`MuseGlimmerForConditionalGeneration`（テキスト部 52 層 Dense Transformer ＋ Vision エンコーダ 50 層）
+* **テキスト部次元（全射影が TP=1 / TP=2 ともに `(had_k=128, had_n=32)` 厳密割り切り可能）**：
+  * `num_hidden_layers = 52`（`sliding_attention` × 39 ＋ `full_attention` × 13 の 3:1 構成、`sliding_window = 2048`）
+  * `hidden_size = 6656`（`= 52 × 128`、TP=2 時 `3328 = 26 × 128`）
+  * `intermediate_size = 19968`（`= 156 × 128`、TP=2 時 `9984 = 78 × 128`）
+  * `q_proj` / `self_attn.gate_proj`: `6656 → 4096`（32 heads × `head_dim=128`）、`k_proj / v_proj`: `6656 → 256`（2 KV heads × 128、TP=2 時 `128 = 4 × 32`）、`o_proj`: `4096 → 6656`
+  * `tie_word_embeddings = false`、`vocab_size = 202048`、`final_logit_softcapping = 20.0`
+* **非量子化・分離対象**：`embed_tokens`、`lm_head`、および Vision 部（50 層・`vision.safetensors` へ分離出力）は非量子化で保持する。
 
 ### ティア構成（現行スコープ）
 
@@ -104,10 +115,10 @@ uint32_t i4_hi8 = (t_hi8 + d_hi8) ^ 0x88888888u;
 | `SRD-3b (u4)` 2-bit ディザ `0x33333333` (`per4`, `shift=2`) | `0.03085` | 15.11 dB | `(0.40, 0.95)` | `per8` と `0.07 dB` 差（命令 2 倍） |
 | `SRD-3b (u4)` 3-bit ディザ `0x77777777` (`per8`, `raw0`) | `0.03136` | 15.04 dB | `(0.32, 0.88)` | `t` レンジが狭く不利 |
 
-### 3.4 オフライン高速エンコーダ（`16^4` = `64 KiB` L1 常駐 LUT 化）
+### 3.4 オフライン厳密決定論的エンコーダ（`s_cost[4][256]` 4 KiB LDS・近似ロス `0.00%`）
 
-* `SQ-3 (u8)` の `32^4` 非一様 LUT（4〜8 MiB）の代わりに、`SRD-3b (i4)` はグリッド自体が `[-8..+7]` の 16 段階であることを活かし、**`16^4 = 65,536` エントリの `uint8` LUT（`64 KiB`、L1 キャッシュ常駐サイズ）** へ軽量化する。
-* 探索手順は `srd_encode_fast_kernel` と同様に、下界枝刈り＋上位 `refine_M = 4` 候補の厳密 FP32 256 点再評価＋`col_weights_32`（対角 Hessian 重み付き）を適用する。
+* `SRD-3b` の 2-bit 4D ディザはグループあたり $4^4 = 256$ 通りしか存在しないため、LUT 近似を使わずブロック先頭で 1,024 スレッド並列に **`s_cost[4][256]`（`4 KiB` LDS、`col_weights_32` 対角 Hessian 重み対応）** を厳密事前計算する（[`src/srd_quark_plugin/kernels/srd3b.hip`](../src/srd_quark_plugin/kernels/srd3b.hip) `srd3b_encode_exact_kernel`、`VGPR=30/34, LDS=29.5 KiB, SPILL=0 B`）。
+* プリセットは `fast` を廃止し、**`quality`**（`G_lim=4096`、全 $2 \times 2^{22} \times 256$ 厳密最適、`16.76 dB` / `298k w/s`）と **`balanced`**（`G_lim=2048`、`16.59 dB` / `540k w/s`）の 2 構成とする（再実行差分 0）。
 
 ### 3.5 保護設計と実効性能（N-band ~6% + LDLQ）
 
@@ -167,27 +178,27 @@ Column-parallel 層（`q/k/v`, `gate/up` 等）を TP=2 で出力行分割した
 
 ---
 
-## 6. 層別割り当てアルゴリズム（感度ベース部分 W4A4）
+## 6. 層別割り当てアルゴリズム（`Muse-Glimmer-1.5-30B` 感度ベース部分 W4A4）
 
-Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中盤〜後半が低い「U 字型」** になる特性を利用し、貪欲法で安全に `SRD-3b (W4A4)` の比率を最大化する。
+Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中盤〜後半が低い「U 字型」** になる特性を利用し、`models/meta-models/Muse-Glimmer-1.5-30B`（テキスト部 52 層 × 8 線形射影 = 416 Linear）に対して貪欲法で安全に `SRD-3b (W4A4)` の比率を最大化する。
 
-1. **単層 $\Delta\text{KL}$ スキャン**：全層を `SRD-4b`（または EXL3-INT8）としたベースラインから、1 モジュールずつ `SRD-3b (W4A4) + 6% W8A8` に差し替えたときの出力ロジット $\Delta\text{KL}_\ell$ をキャリブレーション 64〜128 サンプルで計測。
+1. **単層 $\Delta\text{KL}$ スキャン**：全 52 層を `SRD-4b (W8A8)` としたベースラインから、1 モジュールずつ `SRD-3b (W4A4, group K=128) + 6% W8A8` に差し替えたときの出力ロジット $\Delta\text{KL}_\ell$ をキャリブレーション 64〜128 サンプルで計測。
 2. **貪欲割り当てとガードレール**：
-   * 固定保護枠：Layer 0〜3、最終 2 層、および単体 $\Delta\text{KL}$ が閾値を超えた `down_proj` は **`SRD-4b (W8A8)`** に固定。
-   * 残余モジュールを $\Delta\text{KL}_\ell$ の昇順に **`SRD-3b (W4A4)`** へ切り替え、評価セットでの **Top-1 一致率が `>= 94.5%`**（対 EXL3-INT8 95% 基準で `-0.5 pp` 以内）を割る直前で停止する。
-3. **目標バランス**：全 Linear の **50〜60%** を `SRD-3b (W4A4)` に乗せられれば、Prefill の Linear 全体で **`1.3×〜1.4×`** の明確な実測加速と **約 10% 前後の VRAM 削減** を QAT なしで両立できる。
+   * 固定保護枠：テキスト部の先頭 **Layer 0〜3**、最終 **Layer 50〜51**、および単体 $\Delta\text{KL}$ が閾値を超えた `down_proj`（および必要に応じ高感度の `full_attention` 射影）は **`SRD-4b (W8A8)`** に固定。`embed_tokens`・`lm_head`・Vision 50 層は非量子化（`vision.safetensors` 分離）。
+   * 残余モジュールを $\Delta\text{KL}_\ell$ の昇順に **`SRD-3b (W4A4)`** へ切り替え、評価セットでの **Top-1 一致率が `>= 94.5%`**（BF16 基準・対 4-bit 95% 基準で `-0.5 pp` 以内）を割る直前で停止する。
+3. **目標バランス**：テキスト部 416 Linear の **50〜60%**（特にパラメータ比率の大きい `mlp.gate_proj` / `mlp.up_proj` `6656×19968` および穏やかな `mlp.down_proj` `19968×6656`）を `SRD-3b (W4A4)` に乗せられれば、Prefill の Linear 全体で **`1.3×〜1.4×`** の明確な実測加速と **約 10% 前後の VRAM 削減** を QAT なしで両立できる。
 
 ---
 
-## 7. 実装・検証ロードマップ
+## 7. 実装・検証ロードマップ（`Muse-Glimmer-1.5-30B`）
 
-| Step | マイルストーン | 完了条件（Go / No-Go ゲート） |
-| :--- | :--- | :--- |
-| **Step 1** | `iu4` レーン単位行列テスト ＋ `SRD-3b → i4` + `group K=128` + `had_n=32` マイクロベンチ | `v_wmma_i32_16x16x32_iu4` 実機レーン確定、`K=5120, N=10240`, `M=512..8192` で `SRD-4b (iu8)` 比 **1.6×〜1.85×** の実測 TOPS、`MT` 別の `group K=128` VGPR 検証・`spill=0`、`max_diff=0` |
-| **Step 2** | `SRD-3b` 高速エンコーダ（`16^4` 64 KiB LUT + `per8 d_u2` + LDLQ + 6% N-band + `1:4`） | 22-bit full half-seed での `N(0,1)` SQNR 実測（目標 `>= 16.5 dB`）、および合成 4 層・単層 `down_proj` の OutSQNR 確認 |
-| **Step 3** | Qwen3.8 27B 層別 $\Delta\text{KL}$ スキャン & 部分 W4A4 構築 | 貪欲割り当てで **Top-1 一致率 `>= 94.5%`** を維持できる W4A4 適用率（目標 50%+）を確定 |
-| **Step 4** | Qwen3.8 27B E2E A/B ベンチ（vs EXL3-INT8） | 大バッチ Prefill (`8192×2`) と Decode (`M=1..16`) の双方で速度・VRAM・Top-1 一致率を実測比較 |
-| **Step 5 (Opt)** | N-band 凍結 QAD（KL 蒸留） | Step 3 で W4A4 適用率が 40% 未満に留まった場合のみ、N-band 6%＋スケール/クリップの軽量 QAD で適用率を押し上げる |
+| Step | 状態 | マイルストーン | 完了条件（Go / No-Go ゲート） / 実測結果 |
+| :--- | :---: | :--- | :--- |
+| **Step 1** | **済 (GO)** | `iu4` レーン単位行列テスト ＋ `SRD-3b → i4` + `group K=128` + `had_n=32` マイクロベンチ | `v_wmma_i32_16x16x32_iu4` 連続レーン確定、`K=5120, N=10240`, `M=512..8192` で `SRD-4b (iu8)` 比 **`1.73×〜2.10×`** 実測、`group K=128 (MT=2)` で **`VGPR=171, LDS=512 B, SPILL=0 B`**、全 6 構成 **`max_diff=0`** |
+| **Step 2** | **済 (GO)** | `SRD-3b` 厳密エンコーダ（`s_cost[4][256]` + `per8 d_u2` + `i4` + LDLQ + 6% N-band + `1:4` + §2 白色化 + Plan A） | 独立ホールドアウト 2,048b で **`quality 16.76 dB`** / **`balanced 16.59 dB`**（目標 `>= 16.5 dB` 達成）、合成 `channel_outliers` **`20.17 dB`** / `swiglu_down_proj` **`20.58 dB`**（W4A4 `group K=128`）、全 71 テスト通過 |
+| **Step 3** | 未着手 | `Muse-Glimmer-1.5-30B` 層別 $\Delta\text{KL}$ スキャン & 部分 W4A4 構築 | `models/meta-models/Muse-Glimmer-1.5-30B`（52 層）で貪欲割り当てを実施し、**Top-1 一致率 `>= 94.5%`** を維持できる W4A4 適用率（目標 50%+）を確定（`vision.safetensors` 分離） |
+| **Step 4** | 未着手 | `Muse-Glimmer-1.5-30B` E2E A/B ベンチ（Hybrid W4A4+W8A8 vs `SRD-4b` 全層 / BF16） | 大バッチ Prefill (`8192×2`) と Decode (`M=1..16`) の双方で速度・VRAM・KLD・Top-1 一致率を実測比較（TP=1 / Plan A TP=2） |
+| **Step 5 (Opt)** | 未着手 | N-band 凍結 QAD（KL 蒸留） | Step 3 で W4A4 適用率が 40% 未満に留まった場合のみ、N-band 6%＋スケール/クリップの軽量 QAD で適用率を押し上げる |
 
 ---
 
