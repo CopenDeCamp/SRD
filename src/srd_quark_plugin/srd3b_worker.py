@@ -228,6 +228,33 @@ class PackedSRD3BModule:
     row_perm: np.ndarray          # [N] int32 (perm -> orig)
 
 
+def _compute_stream_ldl_on_device(
+    st: Any,
+    device: torch.device,
+    *,
+    had_k: int = 128,
+    damp: float = 0.01,
+    math_mode: str = "fast_fp32",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute rotated ``block_ldl`` ``(L_d, d_diag_d)`` directly on ``device`` without host caching."""
+    mode = validate_math_mode(math_mode)
+    dt = math_dtype(mode)
+    su_t = torch.from_numpy(np.asarray(st.su_sign, dtype=np.float32)).to(device=device, dtype=dt)
+    h_d = st.H_I_whitened.to(device=device, dtype=dt)
+    h_rot = rotate_hessian(h_d, su_t, int(had_k), device=device, return_device=True, math_mode=mode)
+    l_d, _, d_diag_d = block_ldl(
+        h_rot,
+        block_size=32,
+        damp=float(damp),
+        return_d_diag=True,
+        device=device,
+        return_device=True,
+        math_mode=mode,
+    )
+    del h_d, h_rot
+    return l_d, d_diag_d
+
+
 class StreamLDLCache:
     """Thread-safe host-RAM cache of ``(L, d_diag)`` keyed by ``(layer_idx, stream, damp, math_mode)``.
 
@@ -273,20 +300,9 @@ class StreamLDLCache:
                     l_cpu, d_cpu = cached
                     return l_cpu.to(device=device), d_cpu.to(device=device)
 
-            dt = math_dtype(mode)
-            su_t = torch.from_numpy(np.asarray(st.su_sign, dtype=np.float32)).to(device=device, dtype=dt)
-            h_d = st.H_I_whitened.to(device=device, dtype=dt)
-            h_rot = rotate_hessian(h_d, su_t, int(had_k), device=device, return_device=True, math_mode=mode)
-            l_d, _, d_diag_d = block_ldl(
-                h_rot,
-                block_size=32,
-                damp=float(damp),
-                return_d_diag=True,
-                device=device,
-                return_device=True,
-                math_mode=mode,
+            l_d, d_diag_d = _compute_stream_ldl_on_device(
+                st, device, had_k=had_k, damp=damp, math_mode=mode
             )
-            del h_d, h_rot
 
             l_cpu = l_d.detach().cpu().contiguous()
             d_cpu = d_diag_d.detach().cpu().contiguous()
@@ -530,8 +546,28 @@ def parallel_quantize_srd3b_modules(
     warmup_gpu_blas(dev_list)
     tp_by_dev: Dict[str, torch.Tensor] = {str(d): tp_cpu.to(device=d) for d in dev_list}
 
-    cache = ldl_cache if ldl_cache is not None else StreamLDLCache()
     col_par_set = frozenset(col_parallel_mods)
+
+    def _fetch_ldl(
+        l_idx: int, s_name: str, st: Any, dev: torch.device, eff_spec: SRD3BQuantSpec
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if ldl_cache is not None:
+            return ldl_cache.get_or_compute(
+                l_idx,
+                s_name,
+                st,
+                dev,
+                had_k=eff_spec.had_k,
+                damp=eff_spec.ldlq_damp,
+                math_mode=eff_spec.math_mode,
+            )
+        return _compute_stream_ldl_on_device(
+            st,
+            dev,
+            had_k=eff_spec.had_k,
+            damp=eff_spec.ldlq_damp,
+            math_mode=eff_spec.math_mode,
+        )
 
     resolved_specs: Dict[Tuple[int, str], SRD3BQuantSpec] = {}
     for l_idx, m_name in mod_list:
@@ -593,15 +629,7 @@ def parallel_quantize_srd3b_modules(
                 eff_spec = resolved_specs[(l_idx, m_name)]
                 ldl_key = (int(eff_spec.had_k), float(eff_spec.ldlq_damp), str(eff_spec.math_mode))
                 if ldl_key not in local_ldl:
-                    local_ldl[ldl_key] = cache.get_or_compute(
-                        l_idx,
-                        s_name,
-                        st,
-                        dev,
-                        had_k=eff_spec.had_k,
-                        damp=eff_spec.ldlq_damp,
-                        math_mode=eff_spec.math_mode,
-                    )
+                    local_ldl[ldl_key] = _fetch_ldl(l_idx, s_name, st, dev, eff_spec)
                 L_d, d_diag_d = local_ldl[ldl_key]
                 lin = _get_submodule(layer, m_name)
                 out_local[(l_idx, m_name)] = quantize_srd3b_module_on_device(
@@ -647,15 +675,7 @@ def parallel_quantize_srd3b_modules(
         eff_spec = resolved_specs[(l_idx, m_name)]
         layer = _get_layer(l_idx)
         st = all_stats[l_idx][s_name]
-        L_d, d_diag_d = cache.get_or_compute(
-            l_idx,
-            s_name,
-            st,
-            dev,
-            had_k=eff_spec.had_k,
-            damp=eff_spec.ldlq_damp,
-            math_mode=eff_spec.math_mode,
-        )
+        L_d, d_diag_d = _fetch_ldl(l_idx, s_name, st, dev, eff_spec)
         tp_d = tp_by_dev[str(dev)]
         lin = _get_submodule(layer, m_name)
         res = quantize_srd3b_module_on_device(
