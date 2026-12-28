@@ -1,6 +1,7 @@
 """Safetensors checkpoint export and reload for SRD models (Dense & MoE)."""
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -403,7 +404,8 @@ def export_srd_safetensors(
                 if het_bands and q.band_scales
                 else torch.from_numpy(np.ascontiguousarray(q.scales).copy())
             )
-            N, K = int(q.w_hat.shape[0]), int(q.w_hat.shape[1])
+            N = int(q.w_hat.shape[0]) if q.w_hat is not None else int(q.out_features)
+            K = int(q.w_hat.shape[1]) if q.w_hat is not None else int(q.in_features)
             dense_rows = int(q.dense_q_i8.shape[0]) if q.dense_q_i8 is not None else 0
             srd_rows = N - dense_rows
 
@@ -528,6 +530,8 @@ def export_srd_safetensors(
 
     weights_path = out_dir / "srd_model.safetensors"
     save_file(tensors, str(weights_path), metadata={"format": SRD_FORMAT_VERSION})
+    tensors.clear()
+    seen_ptrs.clear()
 
     engram_file: Optional[str] = None
     engram_keys: List[str] = []
@@ -536,6 +540,7 @@ def export_srd_safetensors(
         save_file(engram_tensors, str(engram_path), metadata={"format": SRD_FORMAT_VERSION, "kind": "engram"})
         engram_file = ENGRAM_FILENAME
         engram_keys = sorted(engram_tensors.keys())
+        engram_tensors.clear()
 
     mtp_file: Optional[str] = None
     mtp_keys: List[str] = []
@@ -544,6 +549,7 @@ def export_srd_safetensors(
         save_file(mtp_tensors, str(mtp_path), metadata={"format": SRD_FORMAT_VERSION, "kind": "mtp"})
         mtp_file = MTP_FILENAME
         mtp_keys = sorted(mtp_tensors.keys())
+        mtp_tensors.clear()
 
     vision_file: Optional[str] = None
     vision_keys: List[str] = []
@@ -552,6 +558,8 @@ def export_srd_safetensors(
         save_file(vision_tensors, str(vision_path), metadata={"format": SRD_FORMAT_VERSION, "kind": "vision"})
         vision_file = VISION_FILENAME
         vision_keys = sorted(vision_tensors.keys())
+        vision_tensors.clear()
+    gc.collect()
 
     cfg_payload: Dict[str, Any] = {
         "format_version": SRD_FORMAT_VERSION,
@@ -718,30 +726,32 @@ def load_srd_safetensors(
         )
         experts[name] = exp_mod.to(target_dev)
 
-    other_tensors = {k: v for k, v in tensors.items() if k not in consumed_keys}
-
-    engram_tensors: Dict[str, torch.Tensor] = {}
-    engram_file = cfg_payload.get("engram_file")
-    if load_engram and engram_file:
-        engram_path = in_dir / str(engram_file)
-        if engram_path.is_file():
-            engram_tensors = load_file(str(engram_path), device="cpu")
-
-    mtp_tensors: Dict[str, torch.Tensor] = {}
-    mtp_file = cfg_payload.get("mtp_file")
-    if load_mtp and mtp_file:
-        mtp_path = in_dir / str(mtp_file)
-        if mtp_path.is_file():
-            mtp_tensors = load_file(str(mtp_path), device="cpu")
-
-    vision_tensors: Dict[str, torch.Tensor] = {}
-    vision_file = cfg_payload.get("vision_file")
-    if load_vision and vision_file:
-        vision_path = in_dir / str(vision_file)
-        if vision_path.is_file():
-            vision_tensors = load_file(str(vision_path), device="cpu")
+    for ck in consumed_keys:
+        tensors.pop(ck, None)
+    other_tensors = tensors
 
     if model is None:
+        engram_tensors: Dict[str, torch.Tensor] = {}
+        engram_file = cfg_payload.get("engram_file")
+        if load_engram and engram_file:
+            engram_path = in_dir / str(engram_file)
+            if engram_path.is_file():
+                engram_tensors = load_file(str(engram_path), device="cpu")
+
+        mtp_tensors: Dict[str, torch.Tensor] = {}
+        mtp_file = cfg_payload.get("mtp_file")
+        if load_mtp and mtp_file:
+            mtp_path = in_dir / str(mtp_file)
+            if mtp_path.is_file():
+                mtp_tensors = load_file(str(mtp_path), device="cpu")
+
+        vision_tensors: Dict[str, torch.Tensor] = {}
+        vision_file = cfg_payload.get("vision_file")
+        if load_vision and vision_file:
+            vision_path = in_dir / str(vision_file)
+            if vision_path.is_file():
+                vision_tensors = load_file(str(vision_path), device="cpu")
+
         out: Dict[str, Any] = {
             "config": cfg_payload,
             "tp_i8": tp_i8,
@@ -759,22 +769,51 @@ def load_srd_safetensors(
             out["vision_tensors"] = vision_tensors
         return out
 
+    # Attach modules and free main safetensors dict before loading large companion files.
     for name, mod in layers.items():
         _set_submodule(model, name, mod)
+    layers.clear()
     for name, emod in experts.items():
         _set_submodule(model, name, emod)
+    experts.clear()
 
-    for k, v in other_tensors.items():
+    for k in list(other_tensors.keys()):
+        v = other_tensors.pop(k)
         _assign_state_tensor(model, k, v, target_dev)
+    gc.collect()
 
-    for k, v in engram_tensors.items():
-        dest_dev = engram_dev if _is_engram_table_weight_key(k) else target_dev
-        _assign_state_tensor(model, k, v, dest_dev)
+    engram_file = cfg_payload.get("engram_file")
+    if load_engram and engram_file:
+        engram_path = in_dir / str(engram_file)
+        if engram_path.is_file():
+            engram_tensors = load_file(str(engram_path), device="cpu")
+            for k in list(engram_tensors.keys()):
+                v = engram_tensors.pop(k)
+                dest_dev = engram_dev if _is_engram_table_weight_key(k) else target_dev
+                _assign_state_tensor(model, k, v, dest_dev)
+            del engram_tensors
+            gc.collect()
 
-    for k, v in mtp_tensors.items():
-        _assign_state_tensor(model, k, v, target_dev)
+    mtp_file = cfg_payload.get("mtp_file")
+    if load_mtp and mtp_file:
+        mtp_path = in_dir / str(mtp_file)
+        if mtp_path.is_file():
+            mtp_tensors = load_file(str(mtp_path), device="cpu")
+            for k in list(mtp_tensors.keys()):
+                v = mtp_tensors.pop(k)
+                _assign_state_tensor(model, k, v, target_dev)
+            del mtp_tensors
+            gc.collect()
 
-    for k, v in vision_tensors.items():
-        _assign_state_tensor(model, k, v, target_dev)
+    vision_file = cfg_payload.get("vision_file")
+    if load_vision and vision_file:
+        vision_path = in_dir / str(vision_file)
+        if vision_path.is_file():
+            vision_tensors = load_file(str(vision_path), device="cpu")
+            for k in list(vision_tensors.keys()):
+                v = vision_tensors.pop(k)
+                _assign_state_tensor(model, k, v, target_dev)
+            del vision_tensors
+            gc.collect()
 
     return model

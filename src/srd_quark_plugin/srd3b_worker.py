@@ -7,6 +7,7 @@ with optional cross-config ``block_ldl`` caching and deterministic key ordering.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import threading
 from dataclasses import dataclass, replace as dc_replace
@@ -242,6 +243,7 @@ def _compute_stream_ldl_on_device(
     su_t = torch.from_numpy(np.asarray(st.su_sign, dtype=np.float32)).to(device=device, dtype=dt)
     h_d = st.H_I_whitened.to(device=device, dtype=dt)
     h_rot = rotate_hessian(h_d, su_t, int(had_k), device=device, return_device=True, math_mode=mode)
+    del h_d
     l_d, _, d_diag_d = block_ldl(
         h_rot,
         block_size=32,
@@ -251,24 +253,30 @@ def _compute_stream_ldl_on_device(
         return_device=True,
         math_mode=mode,
     )
-    del h_d, h_rot
+    del h_rot
     return l_d, d_diag_d
 
 
 class StreamLDLCache:
-    """Thread-safe host-RAM cache of ``(L, d_diag)`` keyed by ``(layer_idx, stream, damp, math_mode)``.
+    """Bounded thread-safe LRU host-RAM cache of ``(L, d_diag)`` keyed by ``(layer_idx, stream, had_k, damp, math_mode)``.
 
     Reusing this cache across multiple quantization specs (e.g. sweeping
     ``G_lim`` or ``dense_top_frac``) avoids redundant ``rotate_hessian`` +
-    ``block_ldl`` factorizations.
+    ``block_ldl`` factorizations while ``max_bytes`` bounds host RAM usage
+    (default 8 GiB, ``None`` disables the cap).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_bytes: Optional[int] = 8 * (1024**3)) -> None:
         self._lock = threading.Lock()
-        self._key_locks: Dict[Tuple[int, str, float, str], threading.Lock] = {}
-        self._store: Dict[Tuple[int, str, float, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._key_locks: Dict[Tuple[int, str, int, float, str], threading.Lock] = {}
+        self._store: "OrderedDict[Tuple[int, str, int, float, str], Tuple[torch.Tensor, torch.Tensor, int]]" = (
+            OrderedDict()
+        )
+        self._max_bytes: Optional[int] = None if max_bytes is None else max(0, int(max_bytes))
+        self._cur_bytes: int = 0
         self.hits: int = 0
         self.misses: int = 0
+        self.evictions: int = 0
 
     def get_or_compute(
         self,
@@ -283,12 +291,13 @@ class StreamLDLCache:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return ``(L_d, d_diag_d)`` on ``device``, computing once and caching on CPU."""
         mode = validate_math_mode(math_mode)
-        key = (int(layer_idx), str(stream_name), float(damp), mode)
+        key = (int(layer_idx), str(stream_name), int(had_k), float(damp), mode)
         with self._lock:
             cached = self._store.get(key)
             if cached is not None:
+                self._store.move_to_end(key)
                 self.hits += 1
-                l_cpu, d_cpu = cached
+                l_cpu, d_cpu, _ = cached
                 return l_cpu.to(device=device), d_cpu.to(device=device)
             klock = self._key_locks.setdefault(key, threading.Lock())
 
@@ -296,25 +305,42 @@ class StreamLDLCache:
             with self._lock:
                 cached = self._store.get(key)
                 if cached is not None:
+                    self._store.move_to_end(key)
                     self.hits += 1
-                    l_cpu, d_cpu = cached
+                    l_cpu, d_cpu, _ = cached
                     return l_cpu.to(device=device), d_cpu.to(device=device)
 
             l_d, d_diag_d = _compute_stream_ldl_on_device(
                 st, device, had_k=had_k, damp=damp, math_mode=mode
             )
 
+            entry_bytes = int(l_d.numel() * l_d.element_size() + d_diag_d.numel() * d_diag_d.element_size())
+            if self._max_bytes is not None and entry_bytes > self._max_bytes:
+                with self._lock:
+                    self.misses += 1
+                    self._key_locks.pop(key, None)
+                return l_d, d_diag_d
+
             l_cpu = l_d.detach().cpu().contiguous()
             d_cpu = d_diag_d.detach().cpu().contiguous()
             with self._lock:
-                self._store[key] = (l_cpu, d_cpu)
+                self._store[key] = (l_cpu, d_cpu, entry_bytes)
+                self._store.move_to_end(key)
+                self._cur_bytes += entry_bytes
                 self.misses += 1
+                if self._max_bytes is not None:
+                    while self._cur_bytes > self._max_bytes and len(self._store) > 1:
+                        ev_key, (_, _, ev_bytes) = self._store.popitem(last=False)
+                        self._cur_bytes -= ev_bytes
+                        self._key_locks.pop(ev_key, None)
+                        self.evictions += 1
             return l_d, d_diag_d
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
             self._key_locks.clear()
+            self._cur_bytes = 0
 
 
 def _get_submodule(root: nn.Module, dotted_name: str) -> nn.Module:
@@ -404,6 +430,7 @@ def quantize_srd3b_module_on_device(
         device=device, dtype=torch.float32
     )
     W_rot = W_perm * sv_sign.unsqueeze(1) * su_d.unsqueeze(0)
+    del W_f32, W_pre, W_perm
     W_rot = apply_hadamard_left_f64(W_rot, int(spec.had_n), device=device, math_mode=spec.math_mode)
     W_rot = apply_hadamard_right_f64(W_rot, int(spec.had_k), device=device, math_mode=spec.math_mode)
 

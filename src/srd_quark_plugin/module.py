@@ -370,6 +370,11 @@ class SRDLinear(nn.Module):
         self._wmma_tiles = None
         self._wmma_tiles_device = None
 
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "SRDLinear":
+        # Clear cached GPU WMMA tiles on device/dtype transforms (e.g. .to("cpu")) to avoid VRAM leaks.
+        self.invalidate_wmma_cache()
+        return super()._apply(fn, recurse=recurse)
+
     def _get_wmma_tiles(self, device: torch.device) -> torch.Tensor:
         if self._wmma_tiles is None or self._wmma_tiles_device != device:
             self._wmma_tiles = pack_wmma_tiles(self.weight_payload.to(device=device))

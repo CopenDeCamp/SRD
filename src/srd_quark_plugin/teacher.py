@@ -44,9 +44,9 @@ def hash_tensor(tensor: torch.Tensor) -> Dict[str, object]:
     payload = tensor.detach().cpu().contiguous()
     if payload.dtype == torch.bfloat16:
         payload = payload.view(torch.int16)
-    data = payload.numpy().tobytes(order="C")
+    view = memoryview(payload.numpy())
     return {
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": hashlib.sha256(view).hexdigest(),
         "dtype": str(tensor.dtype).replace("torch.", ""),
         "shape": list(tensor.shape),
     }
@@ -108,8 +108,12 @@ def _forward_record(
             )
         except TypeError:
             out = model(input_ids=ids)
-    logits = _extract_logits(out).to(torch.float32).cpu()
-    next_logits = logits[:, :-1, :].squeeze(0)
+    logits_raw = _extract_logits(out).detach().cpu()
+    del out
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    next_logits = logits_raw[:, :-1, :].squeeze(0).to(torch.float32)
+    del logits_raw
     logprobs = torch.log_softmax(next_logits, dim=-1).to(torch.float32)
     labels = ids[:, 1:].squeeze(0).cpu()
     if top_k > 0:

@@ -14,6 +14,7 @@ rounded ``SRDLinear`` model before accepting the update.
 from __future__ import annotations
 
 import ctypes
+import gc
 import math
 import random
 import warnings
@@ -138,16 +139,18 @@ class TunableSRDLinear(_TunableSRDLinear):
         inst.dense_rows = int(mod.dense_rows)
         inst.srd_rows = int(mod.srd_rows)
 
+        # Free any cached WMMA tiles on the original module before allocating decoded QAD buffers.
+        mod.invalidate_wmma_cache()
+
         # Decode fixed SRD payloads once into an int8 buffer on `device`.
         q_i8 = mod.dequantize_codes(lib=lib).detach().to(device=device, dtype=torch.int8).contiguous()
         inst.register_buffer("q_i8", q_i8)
 
-        # Optional Dense INT8 top rows.
+        # Optional Dense INT8 top rows (share read-only tensor when already on `device`).
         if inst.dense_rows > 0 and mod.dense_q_i8 is not None and mod.dense_scales is not None:
-            inst.register_buffer(
-                "dense_q_i8",
-                mod.dense_q_i8.detach().to(device=device, dtype=torch.int8).contiguous().clone(),
-            )
+            dq_src = mod.dense_q_i8.detach()
+            dq_buf = dq_src if (dq_src.device == device and dq_src.dtype == torch.int8 and dq_src.is_contiguous()) else dq_src.to(device=device, dtype=torch.int8).contiguous()
+            inst.register_buffer("dense_q_i8", dq_buf)
             ds_t = mod.dense_scales.detach().to(device=device, dtype=torch.float32).contiguous().clone()
             inst.register_buffer("orig_dense_scales", ds_t)
             inst.dense_scale_delta = nn.Parameter(torch.zeros_like(ds_t))
@@ -600,6 +603,22 @@ def sequence_chunked_topk_kl_loss(
     return total_kl / float(T)
 
 
+def _full_kl_chunk_fn(
+    h_chunk: torch.Tensor,
+    lm_head: nn.Module,
+    t_lp_chunk: torch.Tensor,
+) -> torch.Tensor:
+    head_weight = getattr(lm_head, "weight", None)
+    if isinstance(head_weight, torch.Tensor) and head_weight.is_floating_point():
+        h_in = h_chunk.to(device=head_weight.device, dtype=head_weight.dtype)
+    else:
+        h_in = h_chunk
+    logits = lm_head(h_in).to(dtype=torch.float32)
+    s_lp = torch.log_softmax(logits, dim=-1)
+    t_lp = t_lp_chunk.to(device=logits.device, dtype=torch.float32)
+    return (torch.exp(t_lp) * (t_lp - s_lp)).sum(dim=-1).sum()
+
+
 def _sequence_chunked_full_kl_loss(
     hidden_states: torch.Tensor,
     lm_head: nn.Module,
@@ -613,18 +632,20 @@ def _sequence_chunked_full_kl_loss(
     T = int(h_2d.shape[0])
     V = int(teacher_logprobs.shape[-1])
     t_lp_2d = teacher_logprobs.reshape(-1, V)
+    use_ckpt = T > chunk_size and torch.is_grad_enabled() and h_2d.requires_grad
     total_kl: Optional[torch.Tensor] = None
-    head_weight = getattr(lm_head, "weight", None)
     for start in range(0, T, chunk_size):
         stop = min(start + chunk_size, T)
         h_chunk = h_2d[start:stop]
-        if isinstance(head_weight, torch.Tensor) and head_weight.is_floating_point():
-            h_chunk = h_chunk.to(device=head_weight.device, dtype=head_weight.dtype)
-        logits = lm_head(h_chunk).to(dtype=torch.float32)
-        s_lp = torch.log_softmax(logits, dim=-1)
-        t_lp = t_lp_2d[start:stop].to(device=logits.device, dtype=torch.float32)
-        kl_chunk = (torch.exp(t_lp) * (t_lp - s_lp)).sum(dim=-1)
-        total_kl = kl_chunk.sum() if total_kl is None else (total_kl + kl_chunk.sum())
+        t_chunk = t_lp_2d[start:stop]
+        if use_ckpt:
+            def _run(h_c: torch.Tensor, _t=t_chunk) -> torch.Tensor:
+                return _full_kl_chunk_fn(h_c, lm_head, _t)
+
+            chunk_sum = _torch_checkpoint(_run, h_chunk, use_reentrant=False)
+        else:
+            chunk_sum = _full_kl_chunk_fn(h_chunk, lm_head, t_chunk)
+        total_kl = chunk_sum if total_kl is None else (total_kl + chunk_sum)
     assert total_kl is not None
     return total_kl / float(T)
 
@@ -727,38 +748,90 @@ def _evaluate_topk_validation_sum64(
     *,
     device: torch.device,
     include_tail_kl: bool = True,
+    chunk_size: int = 128,
 ) -> Dict[str, Any]:
-    """Ordered FP64 ``sum64`` / ``sum64_rows`` validation fallback for Top-k-only val caches."""
+    """Ordered FP64 ``sum64`` / ``sum64_rows`` validation fallback for Top-k-only val caches.
+
+    Evaluates ``lm_head`` in token chunks and upcasts to FP64 on CPU to avoid
+    materializing ``[T, V]`` FP64 logits in GPU VRAM or host RAM.
+    """
     total_tokens = 0
     kld_parts: List[float] = []
     top1_hits = 0
+    backbone, lm_head = _resolve_backbone_and_head(model)
+    head_weight = getattr(lm_head, "weight", None) if lm_head is not None else None
+
     for rec in documents:
         ids = rec["ids"].to(device=device)
+        idx_all = rec["topk_indices"].to(dtype=torch.long, device="cpu")
+        t_lp_all = rec["topk_logprobs"].to(dtype=torch.float64, device="cpu")
+        tp_all = (
+            rec["tail_prob"].to(dtype=torch.float64, device="cpu")
+            if (include_tail_kl and "tail_prob" in rec and rec["tail_prob"] is not None)
+            else None
+        )
+        T = int(idx_all.shape[0])
+        doc_kl_chunks: List[torch.Tensor] = []
+
         with torch.inference_mode():
-            try:
-                out = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
-            except TypeError:
-                out = model(input_ids=ids)
-        logits = _extract_logits(out)[:, :-1, :].to(torch.float64).cpu().squeeze(0)
-        idx = rec["topk_indices"].to(dtype=torch.long, device="cpu")
-        t_lp = rec["topk_logprobs"].to(dtype=torch.float64, device="cpu")
-        max_z = logits.max(dim=-1, keepdim=True).values
-        log_z = max_z.squeeze(-1) + torch.log(sum64_rows(torch.exp(logits - max_z)))
-        s_topk_lp = logits.gather(-1, idx) - log_z.unsqueeze(-1)
-        p_t = torch.exp(t_lp)
-        kl_rows = sum64_rows(p_t * (t_lp - s_topk_lp))
-        if include_tail_kl and "tail_prob" in rec and rec["tail_prob"] is not None:
-            tp = rec["tail_prob"].to(dtype=torch.float64, device="cpu")
-            s_topk_sum = sum64_rows(torch.exp(s_topk_lp))
-            s_tail = (1.0 - s_topk_sum).clamp_min(1e-7)
-            mask = tp > 0.0
-            tail_kl = tp * (torch.log(tp.clamp_min(1e-7)) - torch.log(s_tail))
-            kl_rows = kl_rows + torch.where(mask, tail_kl, torch.zeros_like(tail_kl))
-        kld_parts.append(sum64(kl_rows))
-        t_top1 = idx[:, 0]
-        s_top1 = logits.argmax(dim=-1)
-        top1_hits += int((t_top1 == s_top1).to(torch.int64).sum().item())
-        total_tokens += int(logits.shape[0])
+            if backbone is not None and lm_head is not None:
+                try:
+                    out = backbone(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+                except TypeError:
+                    out = backbone(input_ids=ids)
+                hidden_2d = _extract_hidden_states(out)[:, :-1, :].reshape(T, -1)
+                del out
+                for start in range(0, T, chunk_size):
+                    stop = min(start + chunk_size, T)
+                    h_c = hidden_2d[start:stop]
+                    if isinstance(head_weight, torch.Tensor) and head_weight.is_floating_point():
+                        h_c = h_c.to(device=head_weight.device, dtype=head_weight.dtype)
+                    logits_c = lm_head(h_c).detach().cpu().to(dtype=torch.float64)
+                    idx_c = idx_all[start:stop]
+                    t_lp_c = t_lp_all[start:stop]
+                    max_z = logits_c.max(dim=-1, keepdim=True).values
+                    log_z = max_z.squeeze(-1) + torch.log(sum64_rows(torch.exp(logits_c - max_z)))
+                    s_topk_lp = logits_c.gather(-1, idx_c) - log_z.unsqueeze(-1)
+                    kl_c = sum64_rows(torch.exp(t_lp_c) * (t_lp_c - s_topk_lp))
+                    if tp_all is not None:
+                        tp_c = tp_all[start:stop]
+                        s_tail = (1.0 - sum64_rows(torch.exp(s_topk_lp))).clamp_min(1e-7)
+                        tail_kl = tp_c * (torch.log(tp_c.clamp_min(1e-7)) - torch.log(s_tail))
+                        kl_c = kl_c + torch.where(tp_c > 0.0, tail_kl, torch.zeros_like(tail_kl))
+                    doc_kl_chunks.append(kl_c)
+                    top1_hits += int((idx_c[:, 0] == logits_c.argmax(dim=-1)).to(torch.int64).sum().item())
+                del hidden_2d
+            else:
+                try:
+                    out = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+                except TypeError:
+                    out = model(input_ids=ids)
+                logits_cpu = _extract_logits(out)[:, :-1, :].detach().cpu().squeeze(0)
+                del out
+                for start in range(0, T, chunk_size):
+                    stop = min(start + chunk_size, T)
+                    logits_c = logits_cpu[start:stop].to(dtype=torch.float64)
+                    idx_c = idx_all[start:stop]
+                    t_lp_c = t_lp_all[start:stop]
+                    max_z = logits_c.max(dim=-1, keepdim=True).values
+                    log_z = max_z.squeeze(-1) + torch.log(sum64_rows(torch.exp(logits_c - max_z)))
+                    s_topk_lp = logits_c.gather(-1, idx_c) - log_z.unsqueeze(-1)
+                    kl_c = sum64_rows(torch.exp(t_lp_c) * (t_lp_c - s_topk_lp))
+                    if tp_all is not None:
+                        tp_c = tp_all[start:stop]
+                        s_tail = (1.0 - sum64_rows(torch.exp(s_topk_lp))).clamp_min(1e-7)
+                        tail_kl = tp_c * (torch.log(tp_c.clamp_min(1e-7)) - torch.log(s_tail))
+                        kl_c = kl_c + torch.where(tp_c > 0.0, tail_kl, torch.zeros_like(tail_kl))
+                    doc_kl_chunks.append(kl_c)
+                    top1_hits += int((idx_c[:, 0] == logits_c.argmax(dim=-1)).to(torch.int64).sum().item())
+                del logits_cpu
+
+        if doc_kl_chunks:
+            kld_parts.append(sum64(torch.cat(doc_kl_chunks, dim=0)))
+        total_tokens += T
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
     total_kld = sum64(torch.tensor(kld_parts, dtype=torch.float64)) if kld_parts else 0.0
     return {
         "tokens": total_tokens,
@@ -1074,9 +1147,11 @@ def run_qad_distillation(
                     include_tail_kl=cfg.include_tail_kl,
                 )
                 if not bool(torch.isfinite(loss)):
+                    del loss
                     continue
                 (loss / float(grad_accum)).backward()
                 step_loss_val += float(loss.detach().item())
+                del loss
                 valid_micro += 1
 
             if valid_micro > 0:
@@ -1158,6 +1233,17 @@ def run_qad_distillation(
             model_cfg.use_cache = saved_use_cache
         if not unwrapped:
             unwrap_and_round_qad(model, wrapped_records, saved_req_grad, commit=False)
+        # Release wrapper decoded INT8 q_i8 buffers and optimizer states before post-round eval.
+        wrapped_records.clear()
+        trainable_params.clear()
+        best_state = None
+        if "opt" in locals():
+            del opt
+        if "sched" in locals():
+            del sched
+        gc.collect()
+        if run_device.type == "cuda":
+            torch.cuda.empty_cache()
         model.train(was_training)
 
     # 6. Re-evaluate rounded SRDLinear model and enforce strict non-degradation guard.

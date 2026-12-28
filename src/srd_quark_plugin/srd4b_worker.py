@@ -151,6 +151,7 @@ def parallel_quantize_srd4b_modules(
     row_sensitivity_map: Optional[Mapping[str, torch.Tensor]] = None,
     cfg_by_key: Optional[Mapping[str, SRDConfig]] = None,
     dense_top_frac_by_key: Optional[Mapping[str, float]] = None,
+    keep_w_hat: bool = False,
     devices: Optional[Sequence[torch.device | str | int]] = None,
     device_contexts: Optional[Mapping[torch.device, DeviceQuantContext]] = None,
     lib: Optional[ctypes.CDLL] = None,
@@ -204,7 +205,7 @@ def parallel_quantize_srd4b_modules(
             w_in = weight.to(device="cpu")
         else:
             w_in = weight
-        return quantize_linear_weight(
+        q = quantize_linear_weight(
             w_in,
             tp_i8,
             resolved_cfgs[lname],
@@ -219,6 +220,9 @@ def parallel_quantize_srd4b_modules(
             worker_devices=[dev],
             device_contexts=contexts,
         )
+        if not keep_w_hat:
+            q.drop_w_hat()
+        return q
 
     return dispatch_work_stealing(
         tasks,

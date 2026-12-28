@@ -410,9 +410,13 @@ class SRDProcessor:
                     sig_key = tuple(input_sigs[name])
                     if sig_key in canonical_h_by_sig:
                         hessians[name] = canonical_h_by_sig[sig_key]
+                        gram_sums.pop(name, None)
                     else:
-                        h = gram_sums[name] / float(cnt)
+                        g_mat = gram_sums.pop(name)
+                        h = g_mat / float(cnt)
+                        del g_mat
                         h_sym = (0.5 * (h + h.transpose(0, 1))).contiguous()
+                        del h
                         canonical_h_by_sig[sig_key] = h_sym
                         hessians[name] = h_sym
                 if collect_sample and sample_bufs[name]:
@@ -578,6 +582,7 @@ class SRDProcessor:
                     with torch.no_grad():
                         mod.weight.data.copy_(q.w_hat.to(device=orig_device, dtype=orig_dtype))
                     if cfg.export_dir is not None:
+                        q.drop_w_hat()
                         self.quantized_weights[name] = q
                 else:
                     packed_mod = SRDLinear.from_quantized(
@@ -587,7 +592,6 @@ class SRDProcessor:
                         use_wmma=cfg.use_wmma,
                     ).to(orig_device)
                     _set_submodule(self.model, name, packed_mod)
-                    self.quantized_weights[name] = q
 
                 if cfg.verbose:
                     print(

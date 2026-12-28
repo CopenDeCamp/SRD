@@ -942,7 +942,7 @@ def _collect_stage_calibration(
                     x_t = x_slice.to(dtype=fast_dt)
                     batch_sq = fast_sum_rows((x_t * x_t).transpose(0, 1), dtype=torch.float64).cpu()
                     batch_gram = (
-                        fast_mm(x_t.transpose(0, 1), x_t).to(dtype=torch.float64)
+                        fast_mm(x_t.transpose(0, 1), x_t).to(device="cpu", dtype=torch.float64)
                         if need_hessian
                         else None
                     )
@@ -2393,7 +2393,11 @@ def quantize_model_streaming(
         # Optional packed module replacement in-memory (after propagation via fast w_hat).
         if cfg.mode == "packed" and not release_block_weights and lazy_handle is None:
             for full_name, local_name, lin_mod in block_linears:
-                q_mod = quantized_weights[full_name]
+                q_mod = (
+                    quantized_weights[full_name]
+                    if keep_quantized_weights
+                    else quantized_weights.pop(full_name)
+                )
                 packed_mod = SRDLinear.from_quantized(
                     q_mod,
                     tp_biased_u32,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gc
 import json
 import os
 import sys
@@ -152,10 +153,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     t0 = time.time()
     print(f"[run_qad] loading teacher_train from {args.teacher_train}", flush=True)
     teacher_train = load_teacher(args.teacher_train)
+    teacher_train_format = teacher_train.get("format")
+    teacher_train_hash = teacher_train.get("teacher_hash")
     teacher_val = None
+    teacher_val_format = None
+    teacher_val_hash = None
     if args.teacher_val:
         print(f"[run_qad] loading teacher_val from {args.teacher_val}", flush=True)
         teacher_val = load_teacher(args.teacher_val)
+        teacher_val_format = teacher_val.get("format")
+        teacher_val_hash = teacher_val.get("teacher_hash")
 
     orig_cfg_json, orig_srd_cfg, orig_tp_i8 = _read_original_srd_metadata(srd_dir)
 
@@ -203,6 +210,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     qad_seconds = time.time() - t1
 
+    # Free teacher caches from host RAM before exporting safetensors.
+    del teacher_train, teacher_val
+    gc.collect()
+    if run_device.type == "cuda":
+        torch.cuda.empty_cache()
+
     t2 = time.time()
     print(f"[run_qad] exporting srd_v1 checkpoint to {out_dir}", flush=True)
     weights_path = export_srd_safetensors(
@@ -229,11 +242,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "out_dir": str(out_dir.resolve()),
         "weights_path": str(weights_path),
         "teacher_train": str(Path(args.teacher_train).resolve()),
-        "teacher_train_format": teacher_train.get("format"),
-        "teacher_train_hash": teacher_train.get("teacher_hash"),
+        "teacher_train_format": teacher_train_format,
+        "teacher_train_hash": teacher_train_hash,
         "teacher_val": str(Path(args.teacher_val).resolve()) if args.teacher_val else None,
-        "teacher_val_format": teacher_val.get("format") if teacher_val is not None else None,
-        "teacher_val_hash": teacher_val.get("teacher_hash") if teacher_val is not None else None,
+        "teacher_val_format": teacher_val_format,
+        "teacher_val_hash": teacher_val_hash,
         "dtype": args.dtype,
         "device": str(run_device),
         "load_seconds": round(load_seconds, 2),

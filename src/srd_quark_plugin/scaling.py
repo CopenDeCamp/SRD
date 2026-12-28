@@ -218,7 +218,7 @@ class QuantizedSRDWeight:
     scale_mode: str                 # "per_channel" | "per_128" | "fixed"
     group_size: int
     dmode: int
-    w_hat: torch.Tensor             # [N, K] float32 dequantized weight in original (unbalanced) domain
+    w_hat: Optional[torch.Tensor]   # [N, K] float32 dequantized weight (None after drop_w_hat())
     mse: float
     nmse: float
     sqnr_db: float
@@ -238,10 +238,37 @@ class QuantizedSRDWeight:
     # §2 W4A8 activation preprocessing: Mean-sub (mu / mean_bias) + sqrt(sigma) whitening
     act_mu: Optional[np.ndarray] = None        # [K] float32 channel mean
     mean_bias: Optional[np.ndarray] = None     # [N] float32 = (W @ mu) added after sv & inv_row_perm
+    out_features: int = 0
+    in_features: int = 0
+
+    def __post_init__(self) -> None:
+        if self.w_hat is not None:
+            if self.out_features <= 0:
+                self.out_features = int(self.w_hat.shape[0])
+            if self.in_features <= 0:
+                self.in_features = int(self.w_hat.shape[1])
+        elif self.out_features <= 0 or self.in_features <= 0:
+            n_srd, k32 = int(self.payloads.shape[0]), int(self.payloads.shape[1])
+            n_dense = int(self.dense_q_i8.shape[0]) if self.dense_q_i8 is not None else 0
+            if self.out_features <= 0:
+                self.out_features = n_srd + n_dense
+            if self.in_features <= 0:
+                self.in_features = (
+                    int(self.dense_q_i8.shape[1]) if (n_srd == 0 and self.dense_q_i8 is not None) else k32 * BLOCK_WEIGHTS
+                )
+
+    def drop_w_hat(self) -> "QuantizedSRDWeight":
+        """Release the FP32 ``w_hat`` matrix to avoid retaining 4 B/param across layers."""
+        if self.w_hat is not None:
+            self.out_features = int(self.w_hat.shape[0])
+            self.in_features = int(self.w_hat.shape[1])
+            self.w_hat = None
+        return self
 
     def effective_bpw(self) -> float:
         """Exact bits per weight including SRD/Dense payloads and all metadata."""
-        N, K = int(self.w_hat.shape[0]), int(self.w_hat.shape[1])
+        N = int(self.w_hat.shape[0]) if self.w_hat is not None else int(self.out_features)
+        K = int(self.w_hat.shape[1]) if self.w_hat is not None else int(self.in_features)
         total_weights = float(N * K)
         n_dense = int(self.dense_q_i8.shape[0]) if self.dense_q_i8 is not None else 0
         n_srd = N - n_dense
@@ -1197,10 +1224,10 @@ def _quantize_core(
                     # Keep cache bounded to avoid holding multiple large [K, K] factor pairs.
                     while len(ldl_cache) >= 2:
                         ldl_cache.pop(next(iter(ldl_cache)))
-                    if K <= 8192 or not use_gpu_math:
+                    if K <= 8192:
                         ldl_cache[cache_key] = (L_factor, H_work, d_diag)
                     else:
-                        # Avoid pinning >4 GB per entry in GPU VRAM for huge K (e.g. 17408).
+                        # Avoid pinning >3.3 GB per entry in RAM/VRAM for huge K (e.g. 17408..20480).
                         owns_ldl = True
                 else:
                     owns_ldl = True
@@ -1208,6 +1235,10 @@ def _quantize_core(
         h_diag_for_ldlq: Optional[torch.Tensor] = None
         if cfg.ldlq_intra_block_hessian_weight:
             h_diag_for_ldlq = d_diag if d_diag is not None else torch.diag(H_work)
+        need_h_work_later = bool(cfg.scale_refit or cfg.ldlq_scale_grid is not None)
+        if owns_ldl and not need_h_work_later:
+            del H_work
+            H_work = None  # type: ignore[assignment]
 
         dense_scales_t: Optional[torch.Tensor] = None
         if dense_rows > 0:
@@ -1397,7 +1428,7 @@ def _quantize_core(
             else:
                 srd_scales_list.append(s_init)
         H_by_dev.clear()
-        if owns_ldl:
+        if owns_ldl and H_work is not None:
             del H_work
     else:
         # RTN path (single slice or per-band slices).
@@ -1640,10 +1671,11 @@ def quantize_linear_weight(
                 )
                 eff_hessian = build_input_hessian(x_centered, damp=0.0, device=dev, math_mode=cfg.math_mode)
             elif eff_hessian is not None and not hessian_is_centered:
-                h64 = eff_hessian.detach().to(device="cpu", dtype=torch.float64)
+                h_c = eff_hessian.detach().to(device="cpu", dtype=torch.float64).clone()
                 m64 = act_mu_t.to(dtype=torch.float64)
-                h_c = h64 - torch.outer(m64, m64)
+                h_c.addr_(m64, m64, alpha=-1.0)
                 eff_hessian = (0.5 * (h_c + h_c.transpose(0, 1))).contiguous()
+                del h_c, m64
 
     # Derive act_rms from act_sample or hessian if not explicitly passed.
     if eff_act_rms is None and act_sample is not None:

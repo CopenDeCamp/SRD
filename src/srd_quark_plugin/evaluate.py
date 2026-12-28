@@ -119,10 +119,21 @@ def nmse(t: torch.Tensor, y: torch.Tensor) -> float:
 
 
 def _argmax_first(x: torch.Tensor) -> torch.Tensor:
-    """Argmax with ties resolved by the smallest index."""
-    max_value = x.max(dim=-1, keepdim=True).values
-    ids = torch.arange(x.shape[-1], device=x.device).expand_as(x)
-    return torch.where(x == max_value, ids, x.shape[-1]).min(dim=-1).values
+    """Argmax with ties resolved by the smallest index (row-chunked to bound RAM)."""
+    if x.ndim <= 1:
+        max_value = x.max(dim=-1, keepdim=True).values
+        ids = torch.arange(x.shape[-1], device=x.device)
+        return torch.where(x == max_value, ids, x.shape[-1]).min(dim=-1).values
+    rows = int(x.shape[0])
+    out = torch.empty(rows, dtype=torch.long, device=x.device)
+    ids = torch.arange(x.shape[-1], device=x.device)
+    step = 256
+    for start in range(0, rows, step):
+        stop = min(start + step, rows)
+        block = x[start:stop]
+        max_value = block.max(dim=-1, keepdim=True).values
+        out[start:stop] = torch.where(block == max_value, ids.unsqueeze(0), block.shape[-1]).min(dim=-1).values
+    return out
 
 
 def _in_topk(student_logits: torch.Tensor, teacher_top1: torch.Tensor, k: int) -> torch.Tensor:
@@ -164,24 +175,46 @@ def _sums(
             "nmse_den": 0.0,
         }
     dtype = torch.promote_types(teacher_logprobs.dtype, student_logits.dtype)
-    teacher_lp = teacher_logprobs.to(dtype)
-    student_lp = torch.log_softmax(student_logits.to(dtype), dim=-1)
-    p_t = torch.exp(teacher_lp)
-    # Strictly ordered ascending FP64 sum over vocabulary via sum64_rows (never batched cumsum).
-    kld = sum64_rows(p_t.to(torch.float64) * (teacher_lp.to(torch.float64) - student_lp.to(torch.float64)))
-    teacher_top1 = _argmax_first(teacher_lp)
-    student_top1 = _argmax_first(student_logits)
-    top1_hits = float(int((teacher_top1 == student_top1).to(torch.int64).sum().item()))
-    top5_hits = float(int(_in_topk(student_logits, teacher_top1, 5).to(torch.int64).sum().item()))
-    nll = -student_lp.gather(1, labels.unsqueeze(1)).squeeze(1)
+    step = 256
+    kld_rows_parts: List[torch.Tensor] = []
+    nll_parts: List[torch.Tensor] = []
+    top1_hits_int = 0
+    top5_hits_int = 0
+
+    for start in range(0, rows, step):
+        stop = min(start + step, rows)
+        t_lp_c = teacher_logprobs[start:stop].to(dtype)
+        s_logits_c = student_logits[start:stop]
+        s_lp_c = torch.log_softmax(s_logits_c.to(dtype), dim=-1)
+        p_t_c = torch.exp(t_lp_c)
+        # Strictly ordered ascending FP64 sum over vocabulary via sum64_rows (0-ULP identical to unchunked).
+        kld_rows_parts.append(
+            sum64_rows(p_t_c.to(torch.float64) * (t_lp_c.to(torch.float64) - s_lp_c.to(torch.float64)))
+        )
+        t_top1_c = _argmax_first(t_lp_c)
+        s_top1_c = _argmax_first(s_logits_c)
+        top1_hits_int += int((t_top1_c == s_top1_c).to(torch.int64).sum().item())
+        top5_hits_int += int(_in_topk(s_logits_c, t_top1_c, 5).to(torch.int64).sum().item())
+        nll_parts.append(-s_lp_c.gather(1, labels[start:stop].unsqueeze(1)).squeeze(1))
+
+    kld = torch.cat(kld_rows_parts, dim=0)
+    nll = torch.cat(nll_parts, dim=0)
+    top1_hits = float(top1_hits_int)
+    top5_hits = float(top5_hits_int)
     nmse_num = 0.0
     nmse_den = 0.0
     if teacher_logits is not None:
         ndtype = torch.promote_types(teacher_logits.dtype, student_logits.dtype)
-        t = teacher_logits.to(ndtype)
-        s = student_logits.to(ndtype)
-        nmse_num = sum64((t - s) ** 2)
-        nmse_den = sum64(t ** 2)
+        nmse_num_parts: List[torch.Tensor] = []
+        nmse_den_parts: List[torch.Tensor] = []
+        for start in range(0, rows, step):
+            stop = min(start + step, rows)
+            t_c = teacher_logits[start:stop].to(ndtype)
+            s_c = student_logits[start:stop].to(ndtype)
+            nmse_num_parts.append(sum64_rows(((t_c - s_c) ** 2).to(torch.float64)))
+            nmse_den_parts.append(sum64_rows((t_c ** 2).to(torch.float64)))
+        nmse_num = sum64(torch.cat(nmse_num_parts, dim=0))
+        nmse_den = sum64(torch.cat(nmse_den_parts, dim=0))
     return {
         "tokens": float(rows),
         "kld_sum": sum64(kld),
@@ -311,7 +344,11 @@ def evaluate_model(
                 )
             except TypeError:
                 out = model(input_ids=ids)
-        student = _extract_logits(out)[:, :-1, :].to(torch.float32).cpu().squeeze(0)
+        student = _extract_logits(out)[:, :-1, :].detach().cpu().squeeze(0)
+        del out
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        student = student.to(torch.float32)
         logprobs = record["logprobs"]
         labels = record["labels"]
         if int(logprobs.shape[0]) != int(student.shape[0]):
@@ -330,7 +367,7 @@ def evaluate_model(
             f"kld={part['all'].get('mean_kld_teacher_student', float('nan')):.4g} "
             f"top1={part['all'].get('top1', float('nan')):.4f}"
         )
-        del student, out
+        del student
         if device.type == "cuda":
             torch.cuda.empty_cache()
     summary = aggregate(parts)
