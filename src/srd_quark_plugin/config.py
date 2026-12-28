@@ -13,30 +13,23 @@ from .numeric import VALID_MATH_MODES, validate_math_mode
 from .rotation import validate_hadamard_pair
 from .sensitivity import VALID_N_BAND_SENSITIVITY_MODES, VALID_OUTLIER_METRICS
 
-try:
-    from quark.common.config import BaseAlgoConfig as _QuarkBaseAlgoConfig
-except Exception:  # pragma: no cover
-    _QuarkBaseAlgoConfig = None
-
 T = TypeVar("T", bound="SRDConfig")
 
-if _QuarkBaseAlgoConfig is not None:
-    _ConfigBase = _QuarkBaseAlgoConfig
-else:
-    @dataclass(eq=True)
-    class _ConfigBase:  # type: ignore[no-redef]
-        name: str = ""
 
-        @classmethod
-        def from_dict(cls: type[T], data: dict[str, Any]) -> T:
-            return cls(**data)
+@dataclass(eq=True)
+class _ConfigBase:
+    name: str = ""
 
-        def update_from_dict(self, data: dict[str, Any]) -> None:
-            for k, v in data.items():
-                setattr(self, k, v)
+    @classmethod
+    def from_dict(cls: type[T], data: dict[str, Any]) -> T:
+        return cls(**data)
 
-        def to_dict(self) -> dict[str, Any]:
-            return asdict(self)
+    def update_from_dict(self, data: dict[str, Any]) -> None:
+        for k, v in data.items():
+            setattr(self, k, v)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _is_power_of_two(n: int) -> bool:
@@ -49,6 +42,7 @@ ALLOWED_LAYER_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "scale_mode",
         "hadamard_k",
         "hadamard_n",
+        "use_act_whitening",
         "n_band_ratios",
         "n_band_widths",
         "n_band_presets",
@@ -124,7 +118,7 @@ def _normalize_override_entry(raw_entry: Any) -> dict[str, Any]:
             entry[k] = int(v)
         elif k in ("n_band_dense_top_frac", "n_band_dense_outlier_frac", "ldlq_damp") and v is not None:
             entry[k] = float(v)
-        elif k in ("scale_refit", "ldlq_intra_block_hessian_weight") and v is not None:
+        elif k in ("scale_refit", "ldlq_intra_block_hessian_weight", "use_act_whitening") and v is not None:
             entry[k] = bool(v)
         else:
             entry[k] = v
@@ -172,6 +166,10 @@ class SRDConfig(_ConfigBase):
     hadamard_n: int = 128           # Chosen from the 7 allowed (had_k, had_n) pairs
     hadamard_seed: int = 2026
     hadamard_rms_scale: bool = True  # Fold channel RMS into su/sv (False = {-1,+1} signs only)
+    # §2 Activation preprocessing for W4A8: Mean-sub (mu / mean_bias) + clamped sqrt(sigma) whitening
+    use_act_whitening: bool = False
+    act_whitening_clamp_ratio: float = 0.05
+    act_whitening_min_sigma_floor: float = 1e-4
     scale_refit: bool = False
     scale_grid: tuple[float, ...] | None = None
     scale_grid_sample_rows: int | None = None
@@ -305,6 +303,14 @@ class SRDConfig(_ConfigBase):
             raise ValueError(f"hadamard_n must be a positive power of two, got {self.hadamard_n}")
         if self.use_hadamard:
             validate_hadamard_pair(int(self.hadamard_k), int(self.hadamard_n))
+        if not (0.0 < float(self.act_whitening_clamp_ratio) <= 1.0):
+            raise ValueError(
+                f"act_whitening_clamp_ratio must be in (0, 1], got {self.act_whitening_clamp_ratio}"
+            )
+        if float(self.act_whitening_min_sigma_floor) <= 0.0:
+            raise ValueError(
+                f"act_whitening_min_sigma_floor must be > 0, got {self.act_whitening_min_sigma_floor}"
+            )
         if self.scale_grid is not None:
             if len(self.scale_grid) == 0 or any((not math.isfinite(v)) or v <= 0.0 for v in self.scale_grid):
                 raise ValueError(f"scale_grid must contain positive finite floats, got {self.scale_grid}")

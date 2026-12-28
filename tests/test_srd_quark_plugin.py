@@ -716,73 +716,6 @@ def test_processor_offline_packed_and_safetensors_roundtrip() -> None:
         assert (y_pack - y_reload).abs().max().item() == 0.0
 
 
-def test_quark_algorithm_registry_integration() -> None:
-    """Verify real AMD Quark BaseAlgoConfig / BaseAlgoProcessor / ALGORITHM_REGISTRY registration."""
-    quark_dir = _REPO_ROOT / "vendor" / "Quark"
-    if not (quark_dir / "quark" / "torch" / "algorithm" / "registry.py").is_file():
-        return
-
-    code = f"""
-import sys, types
-from pathlib import Path
-
-# Mount pure-Python package shells for quark/common and quark/torch/algorithm so we import the
-# real vendor/Quark BaseAlgoConfig, BaseAlgoProcessor, QuarkAlgorithm, and ALGORITHM_REGISTRY
-# without triggering Quark's unrelated C++ hw_emulation JIT build (which needs Python.h).
-qroot = Path({str(quark_dir / "quark")!r})
-for pkg_name, rel in [
-    ("quark", ""),
-    ("quark.common", "common"),
-    ("quark.torch", "torch"),
-    ("quark.torch.algorithm", "torch/algorithm"),
-]:
-    m = types.ModuleType(pkg_name)
-    m.__path__ = [str(qroot / rel)]
-    sys.modules[pkg_name] = m
-sys.modules["quark"].__version__ = "0.0.0-test"
-
-from quark.common.config import BaseAlgoConfig
-from quark.torch.algorithm.processor import BaseAlgoProcessor
-from quark.torch.algorithm.registry import ALGORITHM_REGISTRY
-
-import srd_quark_plugin as rdp
-
-assert issubclass(rdp.SRDConfig, BaseAlgoConfig), "SRDConfig must inherit BaseAlgoConfig"
-assert issubclass(rdp.SRDProcessor, BaseAlgoProcessor), "SRDProcessor must inherit BaseAlgoProcessor"
-
-algo = ALGORITHM_REGISTRY.get("srd")
-assert algo is not None, "srd should auto-register into ALGORITHM_REGISTRY on import"
-assert algo.name == "srd"
-assert algo.algo_config is rdp.SRDConfig
-assert algo.algo_processor is rdp.SRDProcessor
-
-# Idempotent re-registration
-algo2 = rdp.register_srd_plugin(strict=True)
-assert algo2 is algo
-
-built = algo.build_config({{"name": "srd", "scale_mode": "per_128", "mode": "packed", "group_size": 128}})
-assert isinstance(built, rdp.SRDConfig)
-assert built.scale_mode == "per_128"
-assert built.mode == "packed"
-
-llama_cfg = algo.algo_config_map["llama"]
-assert isinstance(llama_cfg, rdp.SRDConfig)
-assert "*lm_head*" in (llama_cfg.exclude_layers or [])
-print("QUARK_REGISTRY_OK")
-"""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{_REPO_ROOT / 'src'}:{quark_dir}"
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, f"Quark registry test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert "QUARK_REGISTRY_OK" in proc.stdout
-
-
 def test_zero_dependency_on_axioq_quark_plugin() -> None:
     """Assert srd_quark_plugin has zero static or runtime dependency on axioq_quark_plugin."""
     pkg_dir = _REPO_ROOT / "src" / "srd_quark_plugin"
@@ -836,7 +769,6 @@ if __name__ == "__main__":
         test_scale_modes_heterogeneous_channels,
         test_srd_linear_forward_exact_and_wmma,
         test_processor_offline_packed_and_safetensors_roundtrip,
-        test_quark_algorithm_registry_integration,
         test_zero_dependency_on_axioq_quark_plugin,
     ]
     t0 = time.perf_counter()

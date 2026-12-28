@@ -277,6 +277,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hadamard", type=_parse_hadamard_pair, default=(128, 128), help="Allowed pair e.g. 128x16, 64x32")
     p.add_argument("--hadamard-seed", type=int, default=2026)
     p.add_argument("--no-hadamard-rms-scale", action="store_true")
+    p.add_argument(
+        "--use-act-whitening",
+        action="store_true",
+        help="Enable §2 W4A8 Mean-sub (mu/mean_bias) + clamped sqrt(sigma) whitening",
+    )
+    p.add_argument("--act-whitening-clamp-ratio", type=float, default=0.05)
     p.add_argument("--use-s-in", action="store_true")
     p.add_argument("--s-in-auto-alpha", action="store_true")
     p.add_argument("--scale-refit", action="store_true")
@@ -461,6 +467,8 @@ def build_config_from_args(
         hadamard_n=had_n,
         hadamard_seed=args.hadamard_seed,
         hadamard_rms_scale=not args.no_hadamard_rms_scale,
+        use_act_whitening=args.use_act_whitening,
+        act_whitening_clamp_ratio=args.act_whitening_clamp_ratio,
         scale_refit=args.scale_refit,
         use_ldlq=args.use_ldlq,
         ldlq_damp=args.ldlq_damp,

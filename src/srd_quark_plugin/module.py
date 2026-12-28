@@ -77,6 +77,8 @@ class SRDLinear(nn.Module):
     dense_q_i8: Optional[torch.Tensor]
     dense_scales: Optional[torch.Tensor]
     inv_row_perm: Optional[torch.Tensor]
+    act_mu: Optional[torch.Tensor]
+    mean_bias: Optional[torch.Tensor]
 
     def __init__(
         self,
@@ -100,6 +102,8 @@ class SRDLinear(nn.Module):
         band_meta: Optional[List[Dict[str, Any]]] = None,
         band_align: Optional[int] = None,
         heterogeneous_bands: bool = False,
+        has_act_mu: bool = False,
+        has_mean_bias: bool = False,
     ) -> None:
         super().__init__()
         if in_features <= 0 or in_features % BLOCK_WEIGHTS != 0:
@@ -179,6 +183,16 @@ class SRDLinear(nn.Module):
             self.register_buffer("inv_row_perm", torch.arange(self.out_features, dtype=torch.int64))
         else:
             self.register_buffer("inv_row_perm", None)
+
+        if has_act_mu:
+            self.register_buffer("act_mu", torch.zeros((self.in_features,), dtype=torch.float32))
+        else:
+            self.register_buffer("act_mu", None)
+
+        if has_mean_bias:
+            self.register_buffer("mean_bias", torch.zeros((self.out_features,), dtype=torch.float32))
+        else:
+            self.register_buffer("mean_bias", None)
 
         self._srd_band_count = 0
         if self.heterogeneous_bands and self.band_meta is not None:
@@ -260,6 +274,8 @@ class SRDLinear(nn.Module):
             band_meta=q.band_meta,
             band_align=q.band_align,
             heterogeneous_bands=het_bands,
+            has_act_mu=(q.act_mu is not None),
+            has_mean_bias=(q.mean_bias is not None),
         )
         if N_srd > 0:
             pay_i32 = torch.from_numpy(np.ascontiguousarray(pay_np).view(np.int32).copy())
@@ -292,6 +308,10 @@ class SRDLinear(nn.Module):
             mod.dense_scales.copy_(torch.from_numpy(np.ascontiguousarray(q.dense_scales).copy()))
         if q.inv_row_perm is not None and mod.inv_row_perm is not None:
             mod.inv_row_perm.copy_(torch.from_numpy(np.ascontiguousarray(q.inv_row_perm, dtype=np.int64).copy()))
+        if q.act_mu is not None and mod.act_mu is not None:
+            mod.act_mu.copy_(torch.from_numpy(np.ascontiguousarray(q.act_mu, dtype=np.float32).copy()))
+        if q.mean_bias is not None and mod.mean_bias is not None:
+            mod.mean_bias.copy_(torch.from_numpy(np.ascontiguousarray(q.mean_bias, dtype=np.float32).copy()))
 
         if bias is not None and mod.bias is not None:
             mod.bias = nn.Parameter(bias.detach().to(device="cpu").clone())
@@ -307,7 +327,10 @@ class SRDLinear(nn.Module):
         *,
         act_rms: Optional[torch.Tensor] = None,
         act_sample: Optional[torch.Tensor] = None,
+        act_mean: Optional[torch.Tensor] = None,
+        act_std: Optional[torch.Tensor] = None,
         hessian: Optional[torch.Tensor] = None,
+        hessian_is_centered: bool = False,
         row_sensitivity: Optional[torch.Tensor] = None,
         layer_name: str = "",
         lut_cache: Optional[Dict[str, Any]] = None,
@@ -322,7 +345,10 @@ class SRDLinear(nn.Module):
             cfg,
             act_rms=act_rms,
             act_sample=act_sample,
+            act_mean=act_mean,
+            act_std=act_std,
             hessian=hessian,
+            hessian_is_centered=hessian_is_centered,
             row_sensitivity=row_sensitivity,
             layer_name=layer_name,
             lut_cache=lut_cache,
@@ -470,7 +496,7 @@ class SRDLinear(nn.Module):
             scale_bits += self.dense_scales.numel() * self.dense_scales.element_size() * 8
 
         extra_bits = 0
-        for vec in (self.s_in, self.su, self.sv):
+        for vec in (self.s_in, self.su, self.sv, self.act_mu, self.mean_bias):
             if vec is not None:
                 extra_bits += vec.numel() * vec.element_size() * 8
         return (payload_bits + float(scale_bits + extra_bits)) / total_weights
@@ -517,6 +543,9 @@ class SRDLinear(nn.Module):
         orig_dtype = x.dtype
         orig_shape = x.shape
 
+        if self.act_mu is not None:
+            x = x - self.act_mu.to(device=x.device, dtype=x.dtype)
+
         if self.s_in is not None:
             x = x / self.s_in.to(device=x.device, dtype=x.dtype)
 
@@ -552,6 +581,9 @@ class SRDLinear(nn.Module):
         if self.inv_row_perm is not None:
             out = out.index_select(-1, self.inv_row_perm.to(device=out.device))
 
+        if self.mean_bias is not None:
+            out = out + self.mean_bias.to(device=out.device, dtype=out.dtype)
+
         if self.bias is not None:
             out = out + self.bias.to(device=out.device, dtype=out.dtype)
 
@@ -562,6 +594,7 @@ class SRDLinear(nn.Module):
             f"in_features={self.in_features}, out_features={self.out_features}, "
             f"dmode={self.dmode}, scale_mode={self.scale_mode!r}, "
             f"use_s_in={self.s_in is not None}, had=({self.had_k},{self.had_n}), "
+            f"whitening={self.act_mu is not None}, "
             f"dense_rows={self.dense_rows}, bias={self.bias is not None}, "
             f"use_wmma={self.use_wmma}, bpw={self.effective_bpw():.4f}"
         )

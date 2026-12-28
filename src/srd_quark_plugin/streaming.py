@@ -1828,9 +1828,12 @@ def quantize_model_streaming(
             f"{loaded_gs.tokens} tokens) from {global_sens_ckpt_path}"
         )
 
+    need_whitening = bool(
+        cfg.use_act_whitening or any(bool(ov.get("use_act_whitening", False)) for ov in cfg.layer_overrides)
+    )
     need_rms = bool(cfg.use_s_in or cfg.use_n_banding)
     need_hessian = bool(cfg.use_ldlq)
-    need_sample = bool(cfg.use_s_in and cfg.s_in_auto_alpha)
+    need_sample = bool((cfg.use_s_in and cfg.s_in_auto_alpha) or need_whitening)
 
     # 4. Initialize or restore hidden_states + layer_kwargs entering `start_block`.
     hiddens: List[torch.Tensor] = []

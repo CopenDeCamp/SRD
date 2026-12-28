@@ -155,6 +155,22 @@ class _TunableSRDLinear(nn.Module):
         else:
             self.register_buffer("inv_row_perm", None)
 
+        if q.act_mu is not None:
+            self.register_buffer(
+                "act_mu",
+                torch.from_numpy(np.asarray(q.act_mu, dtype=np.float32).copy()).to(device),
+            )
+        else:
+            self.register_buffer("act_mu", None)
+
+        if q.mean_bias is not None:
+            self.register_buffer(
+                "mean_bias",
+                torch.from_numpy(np.asarray(q.mean_bias, dtype=np.float32).copy()).to(device),
+            )
+        else:
+            self.register_buffer("mean_bias", None)
+
         if bias is not None:
             self.register_buffer("bias_buf", bias.detach().to(device=device, dtype=torch.float32).clone())
         else:
@@ -265,6 +281,8 @@ class _TunableSRDLinear(nn.Module):
         N = self.out_features
 
         xf = x.reshape(-1, K).to(dtype=torch.float32)
+        if self.act_mu is not None:
+            xf = xf - self.act_mu.reshape(1, K)
         if self.s_in is not None:
             xf = xf / self.s_in.reshape(1, K)
         su_eff = self._effective_su()
@@ -289,6 +307,9 @@ class _TunableSRDLinear(nn.Module):
 
         if self.inv_row_perm is not None:
             y = y.index_select(-1, self.inv_row_perm)
+
+        if self.mean_bias is not None:
+            y = y + self.mean_bias.reshape(1, N)
 
         if self.bias_buf is not None:
             y = y + self.bias_buf.reshape(1, N)

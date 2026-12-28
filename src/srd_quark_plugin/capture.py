@@ -29,6 +29,7 @@ __all__ = [
     "ActivationCapture",
     "CaptureResult",
     "capture_activations",
+    "capture_to_act_mean_std",
     "capture_to_act_rms",
     "capture_to_hessians",
     "load_capture",
@@ -176,6 +177,10 @@ class CaptureResult:
         """Convert captured per-channel ``channel_sumsq`` / ``count`` to ``act_rms[K]`` (fp32)."""
         return capture_to_act_rms(self.tensors, eps=eps)
 
+    def to_act_mean_std(self) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        """Convert captured ``channel_sum`` / ``channel_sumsq`` / ``count`` to ``(mean, std)`` (fp32)."""
+        return capture_to_act_mean_std(self.tensors)
+
     def to_hessians(
         self, *, device: Optional[torch.device | str] = None, math_mode: str = "exact"
     ) -> Dict[str, torch.Tensor]:
@@ -205,6 +210,38 @@ def capture_to_act_rms(
         sumsq = torch.as_tensor(entry["channel_sumsq"], dtype=torch.float64)
         out[str(name)] = torch.sqrt((sumsq / float(cnt)).clamp_min(eps * eps)).to(dtype=torch.float32)
     return out
+
+
+def capture_to_act_mean_std(
+    capture: CaptureResult | Mapping[str, Any],
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    """Extract ``(act_mean_map, act_std_map)`` in FP32 from ordered FP64 capture sums."""
+    if isinstance(capture, CaptureResult):
+        tensors = capture.tensors
+    elif isinstance(capture, Mapping) and "tensors" in capture and isinstance(capture["tensors"], Mapping):
+        tensors = capture["tensors"]
+    else:
+        tensors = capture
+    mean_out: Dict[str, torch.Tensor] = {}
+    std_out: Dict[str, torch.Tensor] = {}
+    for name, entry in tensors.items():
+        if (
+            not isinstance(entry, Mapping)
+            or "channel_sum" not in entry
+            or "channel_sumsq" not in entry
+            or "count" not in entry
+        ):
+            continue
+        cnt = int(entry["count"])
+        if cnt <= 0:
+            continue
+        c_sum = torch.as_tensor(entry["channel_sum"], dtype=torch.float64)
+        c_sumsq = torch.as_tensor(entry["channel_sumsq"], dtype=torch.float64)
+        mu64 = c_sum / float(cnt)
+        var64 = (c_sumsq / float(cnt) - mu64 * mu64).clamp_min(0.0)
+        mean_out[str(name)] = mu64.to(dtype=torch.float32)
+        std_out[str(name)] = torch.sqrt(var64).to(dtype=torch.float32)
+    return mean_out, std_out
 
 
 def capture_to_hessians(

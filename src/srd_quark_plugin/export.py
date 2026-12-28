@@ -335,6 +335,10 @@ def export_srd_safetensors(
                 tensors[f"{name}.dense_scales"] = mod.dense_scales.detach().cpu().contiguous()
             if mod.inv_row_perm is not None:
                 tensors[f"{name}.inv_row_perm"] = mod.inv_row_perm.detach().cpu().contiguous()
+            if mod.act_mu is not None:
+                tensors[f"{name}.act_mu"] = mod.act_mu.detach().cpu().contiguous()
+            if mod.mean_bias is not None:
+                tensors[f"{name}.mean_bias"] = mod.mean_bias.detach().cpu().contiguous()
             if mod.heterogeneous_bands:
                 for idx in range(mod._srd_band_count):
                     b_s = getattr(mod, f"band_scales_{idx}")
@@ -372,6 +376,8 @@ def export_srd_safetensors(
                 "has_sv": mod.sv is not None,
                 "dense_rows": mod.dense_rows,
                 "has_inv_row_perm": mod.inv_row_perm is not None,
+                "has_act_mu": mod.act_mu is not None,
+                "has_mean_bias": mod.mean_bias is not None,
                 "band_meta": mod.band_meta,
                 "band_align": mod.band_align,
                 "heterogeneous_bands": mod.heterogeneous_bands,
@@ -412,6 +418,14 @@ def export_srd_safetensors(
                 tensors[f"{name}.inv_row_perm"] = torch.from_numpy(
                     np.ascontiguousarray(q.inv_row_perm, dtype=np.int64).copy()
                 )
+            if q.act_mu is not None:
+                tensors[f"{name}.act_mu"] = torch.from_numpy(
+                    np.ascontiguousarray(q.act_mu, dtype=np.float32).copy()
+                )
+            if q.mean_bias is not None:
+                tensors[f"{name}.mean_bias"] = torch.from_numpy(
+                    np.ascontiguousarray(q.mean_bias, dtype=np.float32).copy()
+                )
             if het_bands and q.band_scales is not None:
                 for idx, bs in enumerate(q.band_scales):
                     tensors[f"{name}.band_scales_{idx}"] = torch.from_numpy(np.ascontiguousarray(bs).copy())
@@ -447,6 +461,8 @@ def export_srd_safetensors(
                 "has_sv": q.sv is not None,
                 "dense_rows": dense_rows,
                 "has_inv_row_perm": q.inv_row_perm is not None,
+                "has_act_mu": q.act_mu is not None,
+                "has_mean_bias": q.mean_bias is not None,
                 "band_meta": q.band_meta,
                 "band_align": q.band_align,
                 "heterogeneous_bands": het_bands,
@@ -472,6 +488,7 @@ def export_srd_safetensors(
 
     # 4. Preserve all non-quantized parameters & buffers from model.state_dict().
     other_keys: List[str] = []
+    seen_ptrs: Dict[Tuple[int, Tuple[int, ...], torch.dtype], str] = {}
     for key, val in model.state_dict().items():
         owner = key.rsplit(".", 1)[0] if "." in key else ""
         if owner in quantized_prefixes:
@@ -485,7 +502,22 @@ def export_srd_safetensors(
         if separate_vision and is_vision_key(key):
             vision_tensors[key] = val.detach().cpu().contiguous()
             continue
-        tensors[key] = val.detach().cpu().contiguous()
+        t_cpu = val.detach().cpu().contiguous()
+        ptr_sig = (int(val.untyped_storage().data_ptr()), tuple(val.shape), val.dtype)
+        prev_key = seen_ptrs.get(ptr_sig)
+        if prev_key is not None:
+            if key == "lm_head.weight" and "embed_tokens.weight" in prev_key:
+                continue
+            if prev_key == "lm_head.weight" and "embed_tokens.weight" in key:
+                tensors.pop(prev_key, None)
+                if prev_key in other_keys:
+                    other_keys.remove(prev_key)
+                seen_ptrs[ptr_sig] = key
+            else:
+                t_cpu = t_cpu.clone()
+        else:
+            seen_ptrs[ptr_sig] = key
+        tensors[key] = t_cpu
         other_keys.append(key)
 
     weights_path = out_dir / "srd_model.safetensors"
@@ -608,6 +640,8 @@ def load_srd_safetensors(
             has_sv=bool(meta.get("has_sv", False)),
             dense_rows=int(meta.get("dense_rows", 0)),
             has_inv_row_perm=bool(meta.get("has_inv_row_perm", False)),
+            has_act_mu=bool(meta.get("has_act_mu", False)),
+            has_mean_bias=bool(meta.get("has_mean_bias", False)),
             band_meta=meta.get("band_meta", None),
             band_align=meta.get("band_align", None),
             heterogeneous_bands=het_bands,
@@ -643,6 +677,14 @@ def load_srd_safetensors(
             perm_k = f"{name}.inv_row_perm"
             mod.inv_row_perm.copy_(tensors[perm_k])
             consumed_keys.add(perm_k)
+        if meta.get("has_act_mu", False) and mod.act_mu is not None:
+            mu_k = f"{name}.act_mu"
+            mod.act_mu.copy_(tensors[mu_k])
+            consumed_keys.add(mu_k)
+        if meta.get("has_mean_bias", False) and mod.mean_bias is not None:
+            mb_k = f"{name}.mean_bias"
+            mod.mean_bias.copy_(tensors[mb_k])
+            consumed_keys.add(mb_k)
         if het_bands:
             for idx in range(mod._srd_band_count):
                 bs_k = f"{name}.band_scales_{idx}"

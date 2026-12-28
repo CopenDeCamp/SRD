@@ -43,7 +43,7 @@ from .ldlq import (
     refit_scales_hessian,
 )
 from .metrics import layer_mse, layer_nmse, sqnr_db, sum64, sum64_rows
-from .numeric import dot64, fast_dot, fast_mm, fast_sum, fast_sum_rows, is_fast_math, math_dtype, mm64
+from .numeric import dot64, fast_dot, fast_mm, fast_sum, fast_sum_rows, is_fast_math, math_dtype, mm64, mv64
 from .rotation import (
     compute_rotation_scales,
     make_sign_vector,
@@ -232,6 +232,9 @@ class QuantizedSRDWeight:
     band_meta: Optional[List[Dict[str, Any]]] = None
     band_scales: Optional[List[np.ndarray]] = None
     band_align: Optional[int] = None
+    # §2 W4A8 activation preprocessing: Mean-sub (mu / mean_bias) + sqrt(sigma) whitening
+    act_mu: Optional[np.ndarray] = None        # [K] float32 channel mean
+    mean_bias: Optional[np.ndarray] = None     # [N] float32 = (W @ mu) added after sv & inv_row_perm
 
     def effective_bpw(self) -> float:
         """Exact bits per weight including SRD/Dense payloads and all metadata."""
@@ -252,7 +255,7 @@ class QuantizedSRDWeight:
             scale_bits += int(ds_arr.size * ds_arr.itemsize * 8)
 
         extra_bits = 0
-        for vec in (self.s_in, self.su, self.sv):
+        for vec in (self.s_in, self.su, self.sv, self.act_mu, self.mean_bias):
             if vec is not None:
                 arr = np.asarray(vec)
                 extra_bits += int(arr.size * arr.itemsize * 8)
@@ -935,6 +938,64 @@ def _eval_output_error(
     return float(sum64(y_err * y_err))
 
 
+def _compute_srd4b_whitening(
+    W_cpu_f32: torch.Tensor,
+    cfg: SRDConfig,
+    *,
+    act_sample: Optional[torch.Tensor],
+    act_mean: Optional[torch.Tensor],
+    act_std: Optional[torch.Tensor],
+    layer_name: str,
+    had_k: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Compute §2 Mean-sub + clamped ``sqrt(sigma)`` whitening for SRD-4b (W4A8).
+
+    Returns ``(act_mu_f32, sigma_f32, d64, mean_bias_f32, su_whitened_t)`` where
+    ``su_whitened_t`` is fused ``sign_u / d`` in ``cfg.scale_dtype`` when ``had_k > 1``
+    (else ``None``). All reductions strictly use ordered FP64 ``sum64_rows`` / ``mv64``.
+    """
+    N, K = int(W_cpu_f32.shape[0]), int(W_cpu_f32.shape[1])
+    if act_mean is not None and act_std is not None:
+        mu64 = act_mean.detach().to(device="cpu", dtype=torch.float64).reshape(K)
+        sigma64 = act_std.detach().to(device="cpu", dtype=torch.float64).reshape(K).clamp_min(0.0)
+    elif act_sample is not None:
+        x64 = act_sample.detach().to(device="cpu", dtype=torch.float64).reshape(-1, K)
+        m_rows = int(x64.shape[0])
+        if m_rows <= 0:
+            raise ValueError("act_sample must contain at least 1 row for use_act_whitening")
+        xt = x64.transpose(0, 1).contiguous()
+        mu64 = sum64_rows(xt) / float(m_rows)
+        xc_t = (xt - mu64[:, None]).contiguous()
+        var64 = (sum64_rows(xc_t * xc_t) / float(m_rows)).clamp_min(0.0)
+        sigma64 = torch.sqrt(var64)
+    else:
+        raise ValueError(
+            "use_act_whitening=True requires either act_sample or both (act_mean, act_std)"
+        )
+
+    min_floor = float(cfg.act_whitening_min_sigma_floor)
+    clamp_ratio = float(cfg.act_whitening_clamp_ratio)
+    sigma_med = max(float(torch.median(sigma64).item()), min_floor)
+    sigma_floor = max(clamp_ratio * sigma_med, min_floor)
+    d64 = torch.sqrt(sigma64.clamp_min(sigma_floor) / sigma_med)
+
+    act_mu_f32 = mu64.to(dtype=torch.float32)
+    sigma_f32 = sigma64.to(dtype=torch.float32)
+    W64 = W_cpu_f32.to(dtype=torch.float64)
+    mean_bias_f32 = mv64(W64, act_mu_f32.to(dtype=torch.float64)).to(dtype=torch.float32)
+
+    su_whitened_t: Optional[torch.Tensor] = None
+    if had_k > 1:
+        sign_u = make_sign_vector(K, cfg.hadamard_seed, f"{layer_name}:su").to(dtype=torch.float64)
+        su_raw = sign_u / d64
+        if cfg.scale_dtype == "fp16":
+            su_whitened_t = su_raw.clamp(-65504.0, 65504.0).to(dtype=torch.float16)
+        else:
+            su_whitened_t = su_raw.to(dtype=torch.float32)
+
+    return act_mu_f32, sigma_f32, d64, mean_bias_f32, su_whitened_t
+
+
 def _quantize_core(
     W_cpu_f32: torch.Tensor,
     tp_i8: np.ndarray,
@@ -953,6 +1014,9 @@ def _quantize_core(
     ldl_cache: Optional[Dict[Any, Tuple[torch.Tensor, torch.Tensor]]] = None,
     worker_devices: Optional[Sequence[torch.device]] = None,
     device_contexts: Optional[Mapping[torch.device, DeviceQuantContext]] = None,
+    act_mu_t: Optional[torch.Tensor] = None,
+    mean_bias_t: Optional[torch.Tensor] = None,
+    su_override_t: Optional[torch.Tensor] = None,
 ) -> QuantizedSRDWeight:
     N, K = int(W_cpu_f32.shape[0]), int(W_cpu_f32.shape[1])
     K32 = K // BLOCK_WEIGHTS
@@ -1028,17 +1092,34 @@ def _quantize_core(
     if cfg.use_hadamard:
         sign_u = make_sign_vector(K, cfg.hadamard_seed, f"{layer_name}:su") if had_k > 1 else None
         sign_v = make_sign_vector(N, cfg.hadamard_seed, f"{layer_name}:sv") if had_n > 1 else None
-        su_t, sv_t = compute_rotation_scales(
-            W_perm,
-            sign_u,
-            sign_v,
-            had_k,
-            had_n,
-            use_rms_scale=cfg.hadamard_rms_scale,
-            scale_dtype=cfg.scale_dtype,
-            device=device if use_gpu_math else None,
-            math_mode=cfg.math_mode,
-        )
+        if su_override_t is not None and had_k > 1:
+            su_t = su_override_t
+            if had_n > 1 and sign_v is not None:
+                # Compute sv against post-whitening weight magnitude (W_perm / |su_t| == W_perm * d_eff).
+                w_for_sv = W_perm / su_t.detach().to(dtype=torch.float32).abs().clamp_min(1e-12).reshape(1, K)
+                _, sv_t = compute_rotation_scales(
+                    w_for_sv,
+                    None,
+                    sign_v,
+                    1,
+                    had_n,
+                    use_rms_scale=cfg.hadamard_rms_scale,
+                    scale_dtype=cfg.scale_dtype,
+                    device=device if use_gpu_math else None,
+                    math_mode=cfg.math_mode,
+                )
+        else:
+            su_t, sv_t = compute_rotation_scales(
+                W_perm,
+                sign_u,
+                sign_v,
+                had_k,
+                had_n,
+                use_rms_scale=cfg.hadamard_rms_scale,
+                scale_dtype=cfg.scale_dtype,
+                device=device if use_gpu_math else None,
+                math_mode=cfg.math_mode,
+            )
         W_work = rotate_weight(
             W_perm, su_t, sv_t, had_k, had_n, device=device if use_gpu_math else None, math_mode=cfg.math_mode
         )
@@ -1455,6 +1536,8 @@ def _quantize_core(
         band_meta=out_band_meta,
         band_scales=out_band_scales,
         band_align=int(plan.align) if plan is not None else None,
+        act_mu=act_mu_t.cpu().numpy().copy() if act_mu_t is not None else None,
+        mean_bias=mean_bias_t.cpu().numpy().copy() if mean_bias_t is not None else None,
     )
 
 
@@ -1465,7 +1548,10 @@ def quantize_linear_weight(
     *,
     act_rms: Optional[torch.Tensor] = None,
     act_sample: Optional[torch.Tensor] = None,
+    act_mean: Optional[torch.Tensor] = None,
+    act_std: Optional[torch.Tensor] = None,
     hessian: Optional[torch.Tensor] = None,
+    hessian_is_centered: bool = False,
     row_sensitivity: Optional[torch.Tensor] = None,
     layer_name: str = "",
     lut_cache: Optional[Dict[str, Any]] = None,
@@ -1520,8 +1606,43 @@ def quantize_linear_weight(
         if lut_cache is not None and "k_grid" in lut_cache:
             lut_by_k[int(lut_cache["k_grid"])] = lut_cache
 
-    # Derive act_rms from act_sample or hessian if not explicitly passed.
+    # Optional §2 activation preprocessing: Mean-sub (mu / mean_bias) + clamped sqrt(sigma) whitening.
+    act_mu_t: Optional[torch.Tensor] = None
+    mean_bias_t: Optional[torch.Tensor] = None
+    su_override_t: Optional[torch.Tensor] = None
+    whitening_d_f32: Optional[torch.Tensor] = None
     eff_act_rms = act_rms
+    eff_hessian = hessian
+
+    if cfg.use_act_whitening and (act_sample is not None or (act_mean is not None and act_std is not None)):
+        had_k_eff = resolve_hadamard_pair(K, N, cfg.hadamard_k, cfg.hadamard_n)[0] if cfg.use_hadamard else 1
+        act_mu_t, sigma_f32, d64, mean_bias_t, su_override_t = _compute_srd4b_whitening(
+            W_cpu_f32,
+            cfg,
+            act_sample=act_sample,
+            act_mean=act_mean,
+            act_std=act_std,
+            layer_name=layer_name,
+            had_k=had_k_eff,
+        )
+        if had_k_eff <= 1:
+            whitening_d_f32 = d64.to(dtype=torch.float32)
+        if eff_act_rms is None:
+            eff_act_rms = sigma_f32
+        if cfg.use_ldlq and precomputed_ldl is None:
+            if eff_hessian is None and act_sample is not None:
+                x_centered = (
+                    act_sample.detach().to(dtype=torch.float32).reshape(-1, K)
+                    - act_mu_t.to(device=act_sample.device, dtype=torch.float32).reshape(1, K)
+                )
+                eff_hessian = build_input_hessian(x_centered, damp=0.0, device=dev, math_mode=cfg.math_mode)
+            elif eff_hessian is not None and not hessian_is_centered:
+                h64 = eff_hessian.detach().to(device="cpu", dtype=torch.float64)
+                m64 = act_mu_t.to(dtype=torch.float64)
+                h_c = h64 - torch.outer(m64, m64)
+                eff_hessian = (0.5 * (h_c + h_c.transpose(0, 1))).contiguous()
+
+    # Derive act_rms from act_sample or hessian if not explicitly passed.
     if eff_act_rms is None and act_sample is not None:
         if is_fast_math(cfg.math_mode):
             x_t = act_sample.detach().to(dtype=math_dtype(cfg.math_mode)).reshape(-1, K)
@@ -1532,12 +1653,11 @@ def quantize_linear_weight(
             sq = sum64_rows((x64 * x64).transpose(0, 1).contiguous())
             n_tok = max(1, int(x64.shape[0]))
         eff_act_rms = torch.sqrt((sq / float(n_tok)).clamp_min(1e-16)).to(dtype=torch.float32)
-    elif eff_act_rms is None and hessian is not None:
-        h_diag = torch.diag(hessian.detach().to(device="cpu", dtype=torch.float64)).clamp_min(1e-16)
+    elif eff_act_rms is None and eff_hessian is not None:
+        h_diag = torch.diag(eff_hessian.detach().to(device="cpu", dtype=torch.float64)).clamp_min(1e-16)
         eff_act_rms = torch.sqrt(h_diag).to(dtype=torch.float32)
 
     # Derive input Hessian from act_sample when LDLQ is requested without precomputed Hessian.
-    eff_hessian = hessian
     if cfg.use_ldlq and eff_hessian is None and precomputed_ldl is None and act_sample is not None:
         eff_hessian = build_input_hessian(act_sample, damp=0.0, device=dev, math_mode=cfg.math_mode)
 
@@ -1553,6 +1673,8 @@ def quantize_linear_weight(
             x_flat = eval_X.reshape(-1, K)
             t_idx = torch.from_numpy(np.linspace(0, int(x_flat.shape[0]) - 1, 512, dtype=np.int64))
             eval_X = x_flat.index_select(0, t_idx).contiguous()
+        if eval_X is not None and act_mu_t is not None:
+            eval_X = eval_X.to(dtype=torch.float32) - act_mu_t.to(device=eval_X.device, dtype=torch.float32).reshape(1, K)
 
         best_q: Optional[QuantizedSRDWeight] = None
         best_err = float("inf")
@@ -1569,6 +1691,8 @@ def quantize_linear_weight(
                     math_mode=cfg.math_mode,
                 )
             )
+            if whitening_d_f32 is not None:
+                s_in_cand = whitening_d_f32 if s_in_cand is None else (s_in_cand * whitening_d_f32)
             q_cand = _quantize_core(
                 W_cpu_f32,
                 tp_i8,
@@ -1582,10 +1706,13 @@ def quantize_linear_weight(
                 tp_biased_d=tp_biased_d,
                 lib=lib,
                 device=dev,
-                precomputed_ldl=precomputed_ldl if alpha == 0.0 else None,
+                precomputed_ldl=precomputed_ldl if (alpha == 0.0 and whitening_d_f32 is None) else None,
                 ldl_cache=ldl_cache,
                 worker_devices=resolved_workers,
                 device_contexts=resolved_contexts,
+                act_mu_t=act_mu_t,
+                mean_bias_t=mean_bias_t,
+                su_override_t=su_override_t,
             )
             err = _eval_output_error(
                 W_f64, q_cand.w_hat, act_sample=eval_X, hessian=eval_H, device=dev, math_mode=cfg.math_mode
@@ -1606,6 +1733,8 @@ def quantize_linear_weight(
             clip_max=cfg.s_in_clip_max,
             math_mode=cfg.math_mode,
         )
+    if whitening_d_f32 is not None:
+        s_in_t = whitening_d_f32 if s_in_t is None else (s_in_t * whitening_d_f32)
 
     return _quantize_core(
         W_cpu_f32,
@@ -1624,4 +1753,7 @@ def quantize_linear_weight(
         ldl_cache=ldl_cache,
         worker_devices=resolved_workers,
         device_contexts=resolved_contexts,
+        act_mu_t=act_mu_t,
+        mean_bias_t=mean_bias_t,
+        su_override_t=su_override_t,
     )

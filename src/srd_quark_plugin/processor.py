@@ -11,7 +11,14 @@ import torch
 import torch.nn as nn
 
 from . import ordered_gemm_hip, ordered_sum_hip
-from .capture import CaptureResult, _same_live_tensor, _tensor_version, capture_to_act_rms, capture_to_hessians
+from .capture import (
+    CaptureResult,
+    _same_live_tensor,
+    _tensor_version,
+    capture_to_act_mean_std,
+    capture_to_act_rms,
+    capture_to_hessians,
+)
 from .codec import (
     BLOCK_WEIGHTS,
     FAST_ENCODER_PRESETS,
@@ -28,13 +35,6 @@ from .module import SRDLinear
 from .numeric import fast_mm, fast_sum_rows, is_fast_math, math_dtype, mm64
 from .scaling import QuantizedSRDWeight, quantize_linear_weight
 from .sensitivity import SensitivityResult, capture_output_sensitivity, load_sensitivity
-
-try:
-    from quark.torch.algorithm.processor import BaseAlgoProcessor as _QuarkBaseAlgoProcessor
-except Exception:  # pragma: no cover
-    _QuarkBaseAlgoProcessor = None
-
-_ProcessorBase = _QuarkBaseAlgoProcessor if _QuarkBaseAlgoProcessor is not None else object
 
 __all__ = ["SRDProcessor"]
 
@@ -67,8 +67,8 @@ def _infer_model_device(model: nn.Module) -> torch.device:
     return torch.device("cpu")
 
 
-class SRDProcessor(_ProcessorBase):  # type: ignore[misc]
-    """Quark-compatible algorithm processor for SRD quantization.
+class SRDProcessor:
+    """Algorithm processor for SRD weight quantization.
 
     Workflow inside :meth:`apply`:
       1. Select target ``nn.Linear`` modules matching ``include_layers`` /
@@ -476,13 +476,20 @@ class SRDProcessor(_ProcessorBase):  # type: ignore[misc]
         if not targets:
             return
 
+        need_whitening = bool(
+            cfg.use_act_whitening or any(cfg.resolve_for_layer(name).use_act_whitening for name, _ in targets)
+        )
         need_rms = bool(cfg.use_s_in or cfg.use_n_banding)
         need_hessian = bool(cfg.use_ldlq)
-        need_sample = bool(cfg.use_s_in and cfg.s_in_auto_alpha)
+        need_sample = bool((cfg.use_s_in and cfg.s_in_auto_alpha) or need_whitening)
 
         act_rms_map: Dict[str, torch.Tensor] = {}
+        act_mean_map: Dict[str, torch.Tensor] = {}
+        act_std_map: Dict[str, torch.Tensor] = {}
         hessian_map: Dict[str, torch.Tensor] = {}
         sample_map: Dict[str, torch.Tensor] = {}
+        if need_whitening and isinstance(self.calib_data, (CaptureResult, Mapping)):
+            act_mean_map, act_std_map = capture_to_act_mean_std(self.calib_data)
         if (need_rms or need_hessian or need_sample) and (
             self.calib_data is not None or self._explicit_hessians is not None
         ):
@@ -530,6 +537,8 @@ class SRDProcessor(_ProcessorBase):  # type: ignore[misc]
                     cfg,
                     act_rms=act_rms_map.get(name),
                     act_sample=sample_map.get(name),
+                    act_mean=act_mean_map.get(name),
+                    act_std=act_std_map.get(name),
                     hessian=hessian_map.get(name),
                     row_sensitivity=sensitivity_map.get(name),
                     layer_name=name,
