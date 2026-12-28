@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Build a teacher cache with a cache-free, single-pass forward.
+
+The cache is the evaluation reference.  It is built from the corpus JSONL that
+already carries authoritative ``input_ids``; documents are truncated to
+``--max-length`` (default 2048, the design's standard context) before the
+forward, and each document is written to a resumable shard.
+
+Usage::
+
+    python scripts/cache_teacher.py \
+        --model models/Qwen/Qwen3.8-27B \
+        --corpus datasets/corpus_roles \
+        --partitions validation --max-length 2048 \
+        --devices 0,1,2 --out stats/teacher/validation_exact.pt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+
+def _preparse_devices(argv):
+    for index, arg in enumerate(argv):
+        if arg == "--devices" and index + 1 < len(argv):
+            return argv[index + 1]
+        if arg.startswith("--devices="):
+            return arg.split("=", 1)[1]
+    return os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2")
+
+
+# An inherited ``HIP_VISIBLE_DEVICES`` wins, and ``ROCR_VISIBLE_DEVICES`` is not
+# set: setting both narrows the visible list twice and can leave zero devices
+# (measured with ``HIP_VISIBLE_DEVICES=1 ROCR_VISIBLE_DEVICES=1``).
+if "HIP_VISIBLE_DEVICES" not in os.environ:
+    os.environ["HIP_VISIBLE_DEVICES"] = _preparse_devices(sys.argv[1:])
+
+import torch  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from srd_quark_plugin.corpus import read_corpus, split_hash  # noqa: E402
+from srd_quark_plugin.hf_model import load_unquantized_model  # noqa: E402
+from srd_quark_plugin.teacher import build_teacher, input_device, save_teacher  # noqa: E402
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--corpus", required=True)
+    parser.add_argument("--partitions", nargs="+", default=["validation", "test"])
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--max-length", type=int, default=2048)
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--devices", default="0,1,2")
+    parser.add_argument("--max-memory-gib", type=float, default=27.0)
+    parser.add_argument("--logits-dtype", default="float16", choices=("float16", "float32"))
+    parser.add_argument("--no-logits", action="store_true")
+    args = parser.parse_args(argv)
+
+    documents = []
+    for partition in args.partitions:
+        part = read_corpus(
+            args.corpus,
+            partition,
+            max_length=args.max_length,
+            limit=args.limit,
+        )
+        print(
+            f"{partition}: {len(part)} documents, {sum(d.tokens for d in part)} tokens",
+            flush=True,
+        )
+        documents.extend(part)
+    if not documents:
+        raise SystemExit("no documents")
+
+    out = Path(args.out)
+    parts = out.with_suffix(out.suffix + ".parts")
+    if parts.is_dir():
+        shutil.rmtree(parts, ignore_errors=True)
+
+    started = time.time()
+    model = load_unquantized_model(
+        args.model,
+        max_memory_gib=args.max_memory_gib,
+        log=lambda message: print(message, flush=True),
+    )
+    load_seconds = time.time() - started
+
+    started = time.time()
+    payload = build_teacher(
+        model,
+        documents,
+        # Ask the model where its embedding lives rather than assuming cuda:0:
+        # with a sharded model the first layer is not always on visible device 0.
+        device=input_device(model, torch.device("cuda:0")),
+        logits_dtype=torch.float16 if args.logits_dtype == "float16" else torch.float32,
+        store_logits=not args.no_logits,
+        parts_dir=parts,
+        progress=lambda message: print(message, flush=True),
+    )
+    eval_seconds = time.time() - started
+
+    payload["format"] = "axioq_teacher_v1"
+    payload["model"] = str(Path(args.model).resolve())
+    payload["partitions"] = list(args.partitions)
+    payload["max_length"] = args.max_length
+    payload["split_hash"] = split_hash(documents)
+    payload["load_seconds"] = round(load_seconds, 1)
+    payload["forward_seconds"] = round(eval_seconds, 1)
+    save_teacher(payload, out)
+    shutil.rmtree(parts, ignore_errors=True)
+
+    print(
+        json.dumps(
+            {
+                "out": str(out),
+                "documents": len(payload["documents"]),
+                "tokens": payload["tokens"],
+                "file_gib": round(out.stat().st_size / 2**30, 2),
+                "teacher_hash": payload["teacher_hash"],
+                "split_hash": payload["split_hash"],
+                "load_seconds": payload["load_seconds"],
+                "forward_seconds": payload["forward_seconds"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

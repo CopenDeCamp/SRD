@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srd-quark-plugin"
+version = "0.1.0"
+description = "SRD (Seeded Residual Dither) weight quantisation plugin for AMD Quark"
+requires-python = ">=3.11"
+dependencies = [
+  "torch",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+srd_quark_plugin = ["kernels/*.hip", "kernels/*.cpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
