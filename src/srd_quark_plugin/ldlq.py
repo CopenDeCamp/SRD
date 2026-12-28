@@ -196,7 +196,6 @@ def _fast_cholesky_to_block_ldl(
 
         base_damp = float(damp)
         if base_damp > 0.0:
-            H_work = H_work.clone()
             H_work.diagonal().add_(base_damp * diag_mean)
 
         chol: Optional[torch.Tensor] = None
@@ -207,7 +206,6 @@ def _fast_cholesky_to_block_ldl(
                 break
             except RuntimeError:
                 step_damp *= 2.0
-                H_work = H_work.clone()
                 H_work.diagonal().add_(step_damp * diag_mean)
         if chol is None:
             return None, H_work, None
@@ -329,7 +327,6 @@ def block_ldl(
 
         base_damp = float(damp)
         if base_damp > 0.0:
-            H_work = H_work.clone()
             H_work.diagonal().add_(base_damp * diag_mean)
 
         chol: Optional[torch.Tensor] = None
@@ -340,7 +337,6 @@ def block_ldl(
                 break
             except RuntimeError:
                 step_damp *= 2.0
-                H_work = H_work.clone()
                 H_work.diagonal().add_(step_damp * diag_mean)
         if chol is None:
             raise RuntimeError(f"block_ldl GPU Cholesky failed after {max_retries} damping retries")
@@ -357,20 +353,25 @@ def block_ldl(
             act_t = torch.tensor(active, dtype=torch.long, device=gpu_dev)
             c_diags = chol.view(m, bs, m, bs)[act_t, :, act_t, :].contiguous()
             c_diag_invs = torch.linalg.inv(c_diags).contiguous()
+            del c_diags
             for pos, i in enumerate(active):
                 s = i * bs
                 e = s + bs
                 ordered_gemm_hip.mm64_ordered(
                     chol[e:K, s:e], c_diag_invs[pos], out=L_out[e:K, s:e], device=gpu_dev
                 )
+            del c_diag_invs, act_t
             require(finite(L_out), "nonfinite block_ldl result")
 
         if return_d_diag:
             c_all_diags = chol.view(m, bs, m, bs)[idx_b, :, idx_b, :].contiguous()
+            del chol
             d_diag_d = sum64_rows((c_all_diags * c_all_diags).contiguous()).reshape(K).contiguous()
+            del c_all_diags
             if return_device:
                 return L_out.contiguous(), H_work.contiguous(), d_diag_d
             return L_out.cpu().contiguous(), H_work.cpu().contiguous(), d_diag_d.cpu().contiguous()
+        del chol
         if return_device:
             return L_out.contiguous(), H_work.contiguous()
         return L_out.cpu().contiguous(), H_work.cpu().contiguous()
@@ -390,7 +391,6 @@ def block_ldl(
 
     base_damp = float(damp)
     if base_damp > 0.0:
-        H_work = H_work.clone()
         H_work.diagonal().add_(base_damp * diag_mean)
 
     chol_cpu: Optional[torch.Tensor] = None
@@ -401,7 +401,6 @@ def block_ldl(
             break
         except RuntimeError:
             step_damp *= 2.0
-            H_work = H_work.clone()
             H_work.diagonal().add_(step_damp * diag_mean)
     if chol_cpu is None:
         raise RuntimeError(f"block_ldl Cholesky failed after {max_retries} damping retries")
@@ -417,6 +416,7 @@ def block_ldl(
 
     if gpu_dev is not None:
         if not active:
+            del chol_cpu
             eye = torch.eye(K, dtype=torch.float64, device=gpu_dev if return_device else torch.device("cpu"))
             h_ret = H_work.to(gpu_dev).contiguous() if return_device else H_work.contiguous()
             if return_d_diag:
@@ -432,7 +432,9 @@ def block_ldl(
             for i in active
         ]
         c_diag_invs_d = torch.stack(c_diag_inv_list, dim=0).to(gpu_dev).contiguous()
+        del c_diag_inv_list
         chol_d = chol_cpu.to(gpu_dev).contiguous()
+        del chol_cpu
 
         L_out_d = torch.zeros((K, K), dtype=torch.float64, device=gpu_dev)
         idx_b = torch.arange(m, device=gpu_dev)
@@ -443,6 +445,7 @@ def block_ldl(
             ordered_gemm_hip.mm64_ordered(
                 chol_d[e:K, s:e], c_diag_invs_d[pos], out=L_out_d[e:K, s:e], device=gpu_dev
             )
+        del chol_d, c_diag_invs_d
         require(finite(L_out_d), "nonfinite block_ldl result")
         if return_d_diag:
             assert d_diag_cpu is not None
@@ -547,13 +550,21 @@ def refit_scales_hessian(
             s_cand = _cast_scale_dtype(raw.to(dtype=torch.float32), scale_dtype)
             s_old_d = s_old_f64_cpu.to(device=dev, dtype=dt)
             s_cand_d = s_cand.to(device=dev, dtype=dt)
+            del H_t
 
-            e_old = fast_sum_rows(
-                (W_t - s_old_d[:, None] * Q_t) * (WH - s_old_d[:, None] * QH), dtype=torch.float64
-            ).cpu()
-            e_new = fast_sum_rows(
-                (W_t - s_cand_d[:, None] * Q_t) * (WH - s_cand_d[:, None] * QH), dtype=torch.float64
-            ).cpu()
+            dw = W_t - s_old_d[:, None] * Q_t
+            dh = WH - s_old_d[:, None] * QH
+            prod = dw * dh
+            del dw, dh
+            e_old = fast_sum_rows(prod, dtype=torch.float64).cpu()
+            del prod
+
+            dw = W_t - s_cand_d[:, None] * Q_t
+            dh = WH - s_cand_d[:, None] * QH
+            prod = dw * dh
+            del dw, dh, W_t, Q_t, WH, QH
+            e_new = fast_sum_rows(prod, dtype=torch.float64).cpu()
+            del prod
             accept = valid & (e_new < e_old)
             return torch.where(accept, s_cand, s_init).contiguous()
 
@@ -609,9 +620,21 @@ def refit_scales_hessian(
             s_cand = _cast_scale_dtype(raw.to(dtype=torch.float32), scale_dtype)
             s_old_d = s_old_f64_cpu.to(device=gpu_dev)
             s_cand_d = s_cand.to(device=gpu_dev, dtype=torch.float64)
+            del H64
 
-            e_old = sum64_rows((W64 - s_old_d[:, None] * Q64) * (WH - s_old_d[:, None] * QH)).cpu()
-            e_new = sum64_rows((W64 - s_cand_d[:, None] * Q64) * (WH - s_cand_d[:, None] * QH)).cpu()
+            dw = W64 - s_old_d[:, None] * Q64
+            dh = WH - s_old_d[:, None] * QH
+            prod = dw * dh
+            del dw, dh
+            e_old = sum64_rows(prod).cpu()
+            del prod
+
+            dw = W64 - s_cand_d[:, None] * Q64
+            dh = WH - s_cand_d[:, None] * QH
+            prod = dw * dh
+            del dw, dh, W64, Q64, WH, QH
+            e_new = sum64_rows(prod).cpu()
+            del prod
             accept = valid & (e_new < e_old)
             out = torch.where(accept, s_cand, s_init)
             return out.contiguous()
@@ -666,9 +689,21 @@ def refit_scales_hessian(
         raw = torch.where(valid, num / den.clamp_min(eps), s_old_f64)
         s_cand = _cast_scale_dtype(raw.to(dtype=torch.float32), scale_dtype)
         s_cand_f64 = s_cand.to(dtype=torch.float64)
+        del H64
 
-        e_old = sum64_rows((W64 - s_old_f64[:, None] * Q64) * (WH - s_old_f64[:, None] * QH))
-        e_new = sum64_rows((W64 - s_cand_f64[:, None] * Q64) * (WH - s_cand_f64[:, None] * QH))
+        dw = W64 - s_old_f64[:, None] * Q64
+        dh = WH - s_old_f64[:, None] * QH
+        prod = dw * dh
+        del dw, dh
+        e_old = sum64_rows(prod)
+        del prod
+
+        dw = W64 - s_cand_f64[:, None] * Q64
+        dh = WH - s_cand_f64[:, None] * QH
+        prod = dw * dh
+        del dw, dh, W64, Q64, WH, QH
+        e_new = sum64_rows(prod)
+        del prod
         accept = valid & (e_new < e_old)
         out = torch.where(accept, s_cand, s_init)
         return out.contiguous()
@@ -814,8 +849,12 @@ def quantize_blocks_ldlq(
         # - fast_fp64: FP64 W_d, L_d, E_raw_d with native rocBLAS fast_mm (FMA / Split-K)
         # - fast_fp32: FP32 W_d, L_d, E_raw_d with native rocBLAS fast_mm (50% VRAM, ~20x faster)
         sweep_dt = math_dtype(cfg.math_mode)
-        W_f32_d = W_work.detach().to(device=device, dtype=torch.float32).contiguous()
-        W_acc_d = W_f32_d if sweep_dt == torch.float32 else W_f32_d.to(dtype=torch.float64).contiguous()
+        W_f32_tmp = W_work.detach().to(device=device, dtype=torch.float32).contiguous()
+        if sweep_dt == torch.float32:
+            W_acc_d = W_f32_tmp
+        else:
+            W_acc_d = W_f32_tmp.to(dtype=torch.float64).contiguous()
+            del W_f32_tmp
         L_d = L_factor.detach().to(device=device, dtype=sweep_dt).contiguous()
 
         E_raw_d = torch.zeros((N, K), dtype=sweep_dt, device=device)
@@ -848,8 +887,9 @@ def quantize_blocks_ldlq(
                         E_raw_d[:, c1:K], L_d[c1:K, c0:c1], device=device
                     )
                 W_b_adj_d = (W_acc_d[:, c0:c1] + delta_d).to(dtype=torch.float32).contiguous()
+                del delta_d
             else:
-                W_b_adj_d = W_f32_d[:, c0:c1].contiguous()
+                W_b_adj_d = W_acc_d[:, c0:c1].to(dtype=torch.float32).contiguous()
 
             for band, b_scales_d in zip(bands, band_block_scales_d):
                 s, e = band.start, band.end
@@ -939,11 +979,15 @@ def quantize_blocks_ldlq(
                 E_raw_d[:, c0:c1] = W_acc_d[:, c0:c1] - w_hat_work_d[:, c0:c1].to(dtype=torch.float64)
 
         require(finite(E_raw_d), "nonfinite LDLQ residual")
+        del W_acc_d, L_d, E_raw_d, band_block_scales_d
         srd_payloads = (
             srd_payloads_d.cpu().numpy().view(np.uint32).reshape(srd_rows, K32, 4).copy()
         )
+        del srd_payloads_d
         srd_q_i8 = srd_q_i8_d.cpu().contiguous()
+        del srd_q_i8_d
         w_hat_work = w_hat_work_d.cpu().contiguous()
+        del w_hat_work_d
         return srd_payloads, srd_q_i8, dense_q_i8, w_hat_work
 
     # Pure-CPU fallback path (when device is CPU or ordered_gemm_hip is unavailable in exact mode).

@@ -68,7 +68,7 @@ class SensitivityResult:
             t = self.diag_ho[name].detach().cpu().to(dtype=torch.float64).contiguous()
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
-            digest.update(t.numpy().astype("<f8").tobytes())
+            digest.update(memoryview(t.numpy().astype("<f8", copy=False)))
         return digest.hexdigest()
 
 
@@ -156,6 +156,7 @@ def capture_output_sensitivity(
     max_length: Optional[int] = None,
     loss_mode: str = "true_fisher",
     seed: int = 2026,
+    tail_chunk_size: int = 256,
     progress=None,
     math_mode: str = "exact",
 ) -> SensitivityResult:
@@ -245,6 +246,7 @@ def capture_output_sensitivity(
             handles.append(mod.register_forward_pre_hook(_make_pre_hook()))
             handles.append(mod.register_full_backward_hook(_make_bwd_hook(n, int(mod.out_features))))
 
+        t_chunk = max(1, int(tail_chunk_size))
         with torch.enable_grad():
             for idx, item in enumerate(docs):
                 logits, ids_t, doc_id, tok_count = _forward_model(model, item, dev, max_length)
@@ -255,25 +257,48 @@ def capture_output_sensitivity(
                     shift_logits = logits.reshape(-1, int(logits.shape[-1]))
                     shift_ids = None
 
-                shift_f32 = shift_logits.to(dtype=torch.float32)
-                if loss_mode == "true_fisher":
-                    probs = torch.softmax(shift_f32.detach(), dim=-1).cpu()
-                    gen = torch.Generator(device="cpu").manual_seed(_doc_seed(seed, idx, doc_id))
-                    targets = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1).to(device=shift_f32.device)
-                else:
-                    if shift_ids is not None and int(shift_ids.numel()) == int(shift_f32.shape[0]):
-                        targets = shift_ids.to(device=shift_f32.device, dtype=torch.long)
+                n_pos = int(shift_logits.shape[0])
+                grad_shift = torch.empty_like(shift_logits)
+                gen = (
+                    torch.Generator(device="cpu").manual_seed(_doc_seed(seed, idx, doc_id))
+                    if loss_mode == "true_fisher"
+                    else None
+                )
+                use_shift_ids = (
+                    loss_mode == "ce"
+                    and shift_ids is not None
+                    and int(shift_ids.numel()) == n_pos
+                )
+                for t0 in range(0, n_pos, t_chunk):
+                    t1 = min(n_pos, t0 + t_chunk)
+                    lc_f32 = shift_logits[t0:t1].detach().to(dtype=torch.float32).requires_grad_(True)
+                    if loss_mode == "true_fisher":
+                        assert gen is not None
+                        probs_c = torch.softmax(lc_f32.detach(), dim=-1).cpu()
+                        targets_c = (
+                            torch.multinomial(probs_c, num_samples=1, generator=gen)
+                            .squeeze(-1)
+                            .to(device=lc_f32.device)
+                        )
+                        del probs_c
+                    elif use_shift_ids:
+                        assert shift_ids is not None
+                        targets_c = shift_ids[t0:t1].to(device=lc_f32.device, dtype=torch.long)
                     else:
-                        targets = shift_f32.detach().argmax(dim=-1)
+                        targets_c = lc_f32.detach().argmax(dim=-1)
+                    loss_c = F.cross_entropy(lc_f32, targets_c, reduction="sum")
+                    loss_c.backward()
+                    assert lc_f32.grad is not None
+                    grad_shift[t0:t1] = lc_f32.grad.detach().to(dtype=shift_logits.dtype)
+                    del lc_f32, targets_c, loss_c
 
-                loss = F.cross_entropy(shift_f32, targets, reduction="sum")
-                loss.backward()
+                shift_logits.backward(grad_shift)
 
                 doc_ids.append(doc_id)
                 total_tokens += int(tok_count)
                 progress(f"[{idx + 1}/{len(docs)}] {doc_id[:16]} tokens={tok_count} mode={loss_mode}")
 
-                del logits, shift_logits, shift_f32, targets, loss
+                del logits, shift_logits, grad_shift
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
     finally:
@@ -599,16 +624,22 @@ def resolve_model_tail_modules(
     return post_norms, head_entry
 
 
-def _apply_model_tail(
-    model: nn.Module,
+def _apply_post_norms(
     post_norms: Sequence[Tuple[str, nn.Module]],
-    lm_head: nn.Module,
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
     h = hidden_states
     for _name, mod in post_norms:
         h = mod(h)
-    logits = lm_head(h)
+    return h
+
+
+def _apply_lm_head(
+    model: nn.Module,
+    lm_head: nn.Module,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    logits = lm_head(hidden_states)
     if isinstance(logits, (tuple, list)):
         logits = logits[0]
     cfg = getattr(model, "config", None)
@@ -618,6 +649,16 @@ def _apply_model_tail(
         cap = float(softcap)
         logits = torch.tanh(logits / cap) * cap
     return logits
+
+
+def _apply_model_tail(
+    model: nn.Module,
+    post_norms: Sequence[Tuple[str, nn.Module]],
+    lm_head: nn.Module,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    h = _apply_post_norms(post_norms, hidden_states)
+    return _apply_lm_head(model, lm_head, h)
 
 
 def _select_strided_batch_indices(
@@ -661,6 +702,7 @@ def capture_streaming_output_sensitivity(
     doc_ids: Optional[Sequence[str]] = None,
     max_tokens: Optional[int] = None,
     chunk_batches: int = 8,
+    tail_chunk_size: int = 256,
     loss_mode: str = "true_fisher",
     seed: int = 2026,
     math_mode: str = "exact",
@@ -880,10 +922,11 @@ def capture_streaming_output_sensitivity(
                             tail_saved_req[id(p)] = p.requires_grad
                             p.requires_grad_(False)
 
+                t_chunk = max(1, int(tail_chunk_size))
                 with torch.enable_grad():
                     for local_i, orig_idx in enumerate(c_indices):
                         h_last = cur_h[local_i].to(device=dev).detach().requires_grad_(True)
-                        logits = _apply_model_tail(model, post_norms, lm_head_mod, h_last)
+                        h_norm = _apply_post_norms(post_norms, h_last)
                         ids_t = (
                             input_ids_list[orig_idx]
                             if (input_ids_list is not None and orig_idx < len(input_ids_list))
@@ -892,43 +935,79 @@ def capture_streaming_output_sensitivity(
                         tok_cnt = (
                             int(ids_t.numel())
                             if ids_t is not None
-                            else int(logits.shape[0] * logits.shape[1]) if logits.ndim >= 2 else int(logits.shape[0])
+                            else int(h_norm.shape[0] * h_norm.shape[1]) if h_norm.ndim >= 2 else int(h_norm.shape[0])
                         )
                         if doc_ids is not None and orig_idx < len(doc_ids):
                             doc_id = str(doc_ids[orig_idx])
                         else:
                             doc_id = f"doc_{orig_idx}_{tok_cnt}"
 
-                        if logits.ndim == 3 and int(logits.shape[1]) >= 2:
-                            shift_logits = logits[:, :-1, :].reshape(-1, int(logits.shape[-1]))
+                        shifted = h_norm.ndim == 3 and int(h_norm.shape[1]) >= 2
+                        if shifted:
+                            h_shift = h_norm[:, :-1, :]
                             shift_ids = ids_t[:, 1:].reshape(-1) if ids_t is not None else None
                         else:
-                            shift_logits = logits.reshape(-1, int(logits.shape[-1]))
+                            h_shift = h_norm
                             shift_ids = None
 
-                        shift_f32 = shift_logits.to(dtype=torch.float32)
-                        if loss_mode == "true_fisher":
-                            probs = torch.softmax(shift_f32.detach(), dim=-1).cpu()
-                            gen = torch.Generator(device="cpu").manual_seed(_doc_seed(seed, orig_idx, doc_id))
-                            targets = (
-                                torch.multinomial(probs, num_samples=1, generator=gen)
-                                .squeeze(-1)
-                                .to(device=shift_f32.device)
+                        d_model = int(h_shift.shape[-1])
+                        h_shift_flat = h_shift.detach().reshape(-1, d_model)
+                        n_pos = int(h_shift_flat.shape[0])
+                        g_shift_flat = torch.zeros_like(h_shift_flat)
+                        gen = (
+                            torch.Generator(device="cpu").manual_seed(_doc_seed(seed, orig_idx, doc_id))
+                            if loss_mode == "true_fisher"
+                            else None
+                        )
+                        use_shift_ids = (
+                            loss_mode == "ce"
+                            and shift_ids is not None
+                            and int(shift_ids.numel()) == n_pos
+                        )
+                        for t0 in range(0, n_pos, t_chunk):
+                            t1 = min(n_pos, t0 + t_chunk)
+                            hc = h_shift_flat[t0:t1].detach().requires_grad_(True)
+                            lc = _apply_lm_head(model, lm_head_mod, hc)
+                            lc_f32 = lc.to(dtype=torch.float32)
+                            if loss_mode == "true_fisher":
+                                assert gen is not None
+                                probs_c = torch.softmax(lc_f32.detach(), dim=-1).cpu()
+                                targets_c = (
+                                    torch.multinomial(probs_c, num_samples=1, generator=gen)
+                                    .squeeze(-1)
+                                    .to(device=lc_f32.device)
+                                )
+                                del probs_c
+                            elif use_shift_ids:
+                                assert shift_ids is not None
+                                targets_c = shift_ids[t0:t1].to(device=lc_f32.device, dtype=torch.long)
+                            else:
+                                targets_c = lc_f32.detach().argmax(dim=-1)
+                            loss_c = F.cross_entropy(lc_f32, targets_c, reduction="sum")
+                            loss_c.backward()
+                            assert hc.grad is not None
+                            g_shift_flat[t0:t1] = hc.grad.detach()
+                            del hc, lc, lc_f32, targets_c, loss_c
+
+                        if shifted:
+                            g_h_norm = torch.zeros_like(h_norm)
+                            g_h_norm[:, :-1, :] = g_shift_flat.reshape(
+                                int(h_norm.shape[0]), int(h_norm.shape[1]) - 1, d_model
                             )
                         else:
-                            if shift_ids is not None and int(shift_ids.numel()) == int(shift_f32.shape[0]):
-                                targets = shift_ids.to(device=shift_f32.device, dtype=torch.long)
-                            else:
-                                targets = shift_f32.detach().argmax(dim=-1)
+                            g_h_norm = g_shift_flat.reshape_as(h_norm)
 
-                        loss = F.cross_entropy(shift_f32, targets, reduction="sum")
-                        loss.backward()
-                        assert h_last.grad is not None
-                        cur_grads.append(h_last.grad.detach().cpu().contiguous())
+                        if post_norms and h_norm.requires_grad:
+                            h_norm.backward(g_h_norm)
+                            assert h_last.grad is not None
+                            grad_last = h_last.grad.detach().cpu().contiguous()
+                        else:
+                            grad_last = g_h_norm.detach().cpu().contiguous()
 
+                        cur_grads.append(grad_last)
                         used_doc_ids.append(doc_id)
                         total_tokens += int(tok_cnt)
-                        del h_last, logits, shift_logits, shift_f32, targets, loss
+                        del h_last, h_norm, h_shift, h_shift_flat, g_shift_flat, g_h_norm, grad_last
             finally:
                 for m in tail_mods:
                     for p in m.parameters():

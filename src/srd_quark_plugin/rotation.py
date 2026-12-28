@@ -315,6 +315,7 @@ def compute_rotation_scales(
             else:
                 sv_out = _cast_rot_scale(sv_sign, scale_dtype).contiguous()
                 w_mid = w_dev / sv_out.to(device=dev, dtype=dt).reshape(N, 1)
+            del w_dev
 
             w_mid = apply_hadamard_left_f64(w_mid, had_n, device=dev, math_mode=math_mode)
 
@@ -324,7 +325,10 @@ def compute_rotation_scales(
                 raise ValueError("sign_u is required when had_k > 1")
             su_sign = sign_u.detach().to(device="cpu", dtype=torch.float64).reshape(K)
             if use_rms_scale:
-                col_energy = fast_sum_rows((w_mid * w_mid).transpose(0, 1), dtype=torch.float64).cpu()  # [K]
+                w_mid_sq_t = (w_mid * w_mid).transpose(0, 1)
+                del w_mid
+                col_energy = fast_sum_rows(w_mid_sq_t, dtype=torch.float64).cpu()  # [K]
+                del w_mid_sq_t
                 col_rms = torch.sqrt((col_energy / float(N)).clamp_min(0.0))
                 mean_col = fast_sum(col_rms, dtype=torch.float64) / float(K)
                 if mean_col > eps:
@@ -375,6 +379,7 @@ def compute_rotation_scales(
         else:
             sv_out = _cast_rot_scale(sv_sign, scale_dtype).contiguous()
             w_mid = w_f64 / sv_out.to(dtype=torch.float64).reshape(N, 1)
+        del w_f64
 
         w_mid = apply_hadamard_left_f64(w_mid, had_n, device=device)
 
@@ -384,7 +389,10 @@ def compute_rotation_scales(
             raise ValueError("sign_u is required when had_k > 1")
         su_sign = sign_u.detach().to(device="cpu", dtype=torch.float64).reshape(K)
         if use_rms_scale:
-            col_energy = sum64_rows((w_mid * w_mid).transpose(0, 1).contiguous()).cpu()  # [K]
+            w_mid_sq_t = (w_mid * w_mid).transpose(0, 1).contiguous()
+            del w_mid
+            col_energy = sum64_rows(w_mid_sq_t).cpu()  # [K]
+            del w_mid_sq_t
             col_rms = torch.sqrt((col_energy / float(N)).clamp_min(0.0))
             mean_col = sum64(col_rms) / float(K)
             if mean_col > eps:
@@ -439,7 +447,10 @@ def rotate_weight(
         su_t = su.detach().to(device=dev, dtype=dt).reshape(K)
         if bool((su_t.abs() < 1e-30).any()):
             raise ValueError("su contains zero entry; input rotation scale must be non-zero")
-        x = x / su_t.reshape(1, K)
+        if sv is not None and had_n > 1:
+            x.div_(su_t.reshape(1, K))
+        else:
+            x = x / su_t.reshape(1, K)
         x = apply_hadamard_right_f64(x, had_k, device=dev, math_mode=math_mode)
 
     return x.to(device="cpu", dtype=torch.float32).contiguous()
@@ -468,12 +479,12 @@ def unrotate_weight(
     if su is not None and had_k > 1:
         su_t = su.detach().to(device=dev, dtype=dt).reshape(K)
         x = apply_hadamard_right_f64(x, had_k, device=dev, math_mode=math_mode)
-        x = x * su_t.reshape(1, K)
+        x.mul_(su_t.reshape(1, K))
 
     if sv is not None and had_n > 1:
         sv_t = sv.detach().to(device=dev, dtype=dt).reshape(N)
         x = apply_hadamard_left_f64(x, had_n, device=dev, math_mode=math_mode)
-        x = x * sv_t.reshape(N, 1)
+        x.mul_(sv_t.reshape(N, 1))
 
     return x.to(device="cpu", dtype=torch.float32).contiguous()
 
@@ -504,11 +515,13 @@ def rotate_hessian(
     if su is None or had_k <= 1:
         return h_t if return_device else h_t.to(device="cpu", dtype=torch.float64).contiguous()
     su_t = su.detach().to(device=dev, dtype=dt).reshape(K)
-    h_t = (h_t * su_t.reshape(K, 1)) * su_t.reshape(1, K)
+    h_t = h_t * su_t.reshape(K, 1)
+    h_t.mul_(su_t.reshape(1, K))
     h_t = apply_hadamard_right_f64(h_t, had_k, device=dev, math_mode=math_mode)
     h_t = apply_hadamard_left_f64(h_t, had_k, device=dev, math_mode=math_mode)
     # Enforce exact symmetry against rounding asymmetry before Cholesky.
     out = (0.5 * (h_t + h_t.transpose(0, 1))).contiguous()
+    del h_t
     return out if return_device else out.to(device="cpu", dtype=torch.float64).contiguous()
 
 

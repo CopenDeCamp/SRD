@@ -18,6 +18,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import shutil
@@ -51,7 +52,8 @@ from srd_quark_plugin.hf_model import load_unquantized_model  # noqa: E402
 from srd_quark_plugin.teacher import (  # noqa: E402
     TEACHER_FORMAT_TOPK_V1,
     TEACHER_FORMAT_V1,
-    build_teacher,
+    assemble_teacher_shards,
+    build_teacher_shards,
     input_device,
     save_teacher,
 )
@@ -102,47 +104,56 @@ def main(argv=None) -> int:
     load_seconds = time.time() - started
 
     started = time.time()
-    payload = build_teacher(
+    shard_meta = build_teacher_shards(
         model,
         documents,
         # Ask the model where its embedding lives rather than assuming cuda:0:
         # with a sharded model the first layer is not always on visible device 0.
         device=input_device(model, torch.device("cuda:0")),
+        parts_dir=parts,
         logits_dtype=torch.float16 if args.logits_dtype == "float16" else torch.float32,
         store_logits=not args.no_logits,
         top_k=args.top_k,
-        parts_dir=parts,
         progress=lambda message: print(message, flush=True),
     )
     eval_seconds = time.time() - started
 
-    payload["format"] = TEACHER_FORMAT_TOPK_V1 if args.top_k > 0 else TEACHER_FORMAT_V1
-    payload["model"] = str(Path(args.model).resolve())
-    payload["partitions"] = list(args.partitions)
-    payload["max_length"] = args.max_length
-    payload["split_hash"] = split_hash(documents)
-    payload["load_seconds"] = round(load_seconds, 1)
-    payload["forward_seconds"] = round(eval_seconds, 1)
+    # Unload the teacher model before assembling shards into host RAM and saving.
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    payload = assemble_teacher_shards(
+        shard_meta,
+        extra_meta={
+            "format": TEACHER_FORMAT_TOPK_V1 if args.top_k > 0 else TEACHER_FORMAT_V1,
+            "model": str(Path(args.model).resolve()),
+            "partitions": list(args.partitions),
+            "max_length": args.max_length,
+            "split_hash": split_hash(documents),
+            "load_seconds": round(load_seconds, 1),
+            "forward_seconds": round(eval_seconds, 1),
+        },
+    )
     save_teacher(payload, out)
+    summary = {
+        "out": str(out),
+        "format": payload["format"],
+        "top_k": int(args.top_k),
+        "documents": len(payload["documents"]),
+        "tokens": payload["tokens"],
+        "file_gib": round(out.stat().st_size / 2**30, 2),
+        "teacher_hash": payload["teacher_hash"],
+        "split_hash": payload["split_hash"],
+        "load_seconds": payload["load_seconds"],
+        "forward_seconds": payload["forward_seconds"],
+    }
+    del payload
+    gc.collect()
     shutil.rmtree(parts, ignore_errors=True)
 
-    print(
-        json.dumps(
-            {
-                "out": str(out),
-                "format": payload["format"],
-                "top_k": int(args.top_k),
-                "documents": len(payload["documents"]),
-                "tokens": payload["tokens"],
-                "file_gib": round(out.stat().st_size / 2**30, 2),
-                "teacher_hash": payload["teacher_hash"],
-                "split_hash": payload["split_hash"],
-                "load_seconds": payload["load_seconds"],
-                "forward_seconds": payload["forward_seconds"],
-            },
-            indent=2,
-        )
-    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 

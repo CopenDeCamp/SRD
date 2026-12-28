@@ -872,6 +872,7 @@ def quantize_linear_weight_srd3b(
     import torch
 
     W64 = torch.as_tensor(W, dtype=torch.float64, device="cpu").contiguous()
+    W_ref_f32 = W64.to(dtype=torch.float32).contiguous()
     N, K = int(W64.shape[0]), int(W64.shape[1])
     if K % 32 != 0:
         raise ValueError(f"K={K} must be divisible by 32")
@@ -885,6 +886,7 @@ def quantize_linear_weight_srd3b(
         )
         d_eff_t = torch.from_numpy(whitening.d_eff).to(dtype=torch.float64)
         W_pre = W64 * d_eff_t.reshape(1, K)
+        del W64
         su_f64 = make_sign_vector(K, hadamard_seed, f"{layer_name}:u").to(dtype=torch.float64)
         su_export = whitening.su_whitened
         # Whitened centered calibration activations for input Hessian H_I:
@@ -892,8 +894,10 @@ def quantize_linear_weight_srd3b(
         X64 = torch.as_tensor(X_calib, dtype=torch.float64, device="cpu").reshape(-1, K)
         mu64 = torch.from_numpy(whitening.mu.astype(np.float64))
         X_for_H = (X64 - mu64.reshape(1, K)) / d_eff_t.reshape(1, K)
+        del X64
     else:
         W_pre = W64
+        del W64
         su_f64 = make_sign_vector(K, hadamard_seed, f"{layer_name}:u").to(dtype=torch.float64)
         su_export = su_f64.to(dtype=torch.float16).numpy().copy()
         X_for_H = (
@@ -918,11 +922,13 @@ def quantize_linear_weight_srd3b(
         srd_row_order="orig",
     )
     W_perm = W_pre[torch.from_numpy(plan_a.row_perm)].contiguous()
+    del W_pre
 
     # 3. Bilateral Hadamard rotation (pure {-1, +1} signs on both input & output)
     sv_f64 = make_sign_vector(N, hadamard_seed, f"{layer_name}:v").to(dtype=torch.float64)
     sv_export = sv_f64.to(dtype=torch.float16).numpy().copy()
     W_rot = W_perm * sv_f64.reshape(N, 1) * su_f64.reshape(1, K)
+    del W_perm
     W_rot = apply_hadamard_left_f64(W_rot, hn, device=device)
     W_rot = apply_hadamard_right_f64(W_rot, hk, device=device).cpu().contiguous()  # [N, K] FP64 CPU
 
@@ -932,7 +938,9 @@ def quantize_linear_weight_srd3b(
     d_diag_1d = None
     if use_gpu_ldlq:
         H_I = build_input_hessian(X_for_H, damp=0.0, device=device)
+        del X_for_H
         H_rot = rotate_hessian(H_I, su_f64, hk, device=device)
+        del H_I
         if use_intra_block_weight:
             L_blocks, _, d_diag_1d = block_ldl(
                 H_rot, block_size=32, damp=ldlq_damp, return_d_diag=True, device=device,
@@ -941,6 +949,9 @@ def quantize_linear_weight_srd3b(
             L_blocks, _ = block_ldl(
                 H_rot, block_size=32, damp=ldlq_damp, return_d_diag=False, device=device,
             )
+        del H_rot
+    else:
+        del X_for_H
 
     # 5. Quantize each shard & band (Dense INT8 + SRD-3b with optional LDLQ)
     if lib is None:
@@ -982,12 +993,14 @@ def quantize_linear_weight_srd3b(
                         q_hat64 = q_hat.to(dtype=torch.float64)
                         W_rot_hat[r0:r1, c0:c1] = q_hat64
                         E_raw[:, c0:c1] = Wb[:, c0:c1] - q_hat64
+                    del E_raw
                 else:
                     q_all, q_hat_all = quantize_dense_int8_block(Wb, d_scales)
                     d_q_cols.copy_(q_all)
                     W_rot_hat[r0:r1].copy_(q_hat_all.to(dtype=torch.float64))
                 dense_q_parts.append(d_q_cols.numpy().copy())
                 dense_s_parts.append(d_scales.to(dtype=torch.float16).numpy().copy())
+                del d_q_cols
             else:
                 # Per-channel scale for SRD-3b rows: row_rms * base_scale (FP16)
                 row_energy = sum64_rows(Wb * Wb)
@@ -1024,6 +1037,8 @@ def quantize_linear_weight_srd3b(
                         q_hat64 = q_i8_d.cpu().to(dtype=torch.float64) * s_f64[:, None]
                         W_rot_hat[r0:r1, c0:c1] = q_hat64
                         E_raw[:, c0:c1] = Wb[:, c0:c1] - q_hat64
+                        del pay_d, q_i8_d
+                    del E_raw
                 else:
                     blk_all = Wb.reshape(nb_rows * K32, 32).to(dtype=torch.float32)
                     sc_rep = s_f64.to(dtype=torch.float32).repeat_interleave(K32)
@@ -1034,26 +1049,32 @@ def quantize_linear_weight_srd3b(
                     q_i8_d = decode_srd3b_gpu(pay_d, tp_d, lib=lib).reshape(nb_rows, K)
                     band_pay = pay_d.cpu().numpy().view(np.uint32).reshape(nb_rows, K32, 3).copy()
                     W_rot_hat[r0:r1] = q_i8_d.cpu().to(dtype=torch.float64) * s_f64[:, None]
+                    del blk_all, sc_rep, pay_d, q_i8_d
 
                 srd_pay_parts.append(band_pay)
                 srd_scl_parts.append(s_fp16.numpy().copy())
+            del Wb
+
+    del W_rot, L_blocks, d_diag_1d, tp_d
 
     # 6. Unrotate & unpermute back to original weight domain for exact weight MSE/SQNR
     W_unrot = apply_hadamard_right_f64(W_rot_hat, hk, device=device)
     W_unrot = apply_hadamard_left_f64(W_unrot, hn, device=device).cpu().contiguous()
-    W_unrot = W_unrot * sv_f64.reshape(N, 1) * su_f64.reshape(1, K)
+    W_unrot.mul_(sv_f64.reshape(N, 1))
+    W_unrot.mul_(su_f64.reshape(1, K))
     W_unperm = W_unrot[torch.from_numpy(plan_a.inv_row_perm)].contiguous()
+    del W_unrot
     if whitening is not None:
         d_eff_t = torch.from_numpy(whitening.d_eff).to(dtype=torch.float64)
-        W_hat_f64 = W_unperm / d_eff_t.reshape(1, K)
-    else:
-        W_hat_f64 = W_unperm
-    W_hat_f32 = W_hat_f64.to(dtype=torch.float32).contiguous()
+        W_unperm.div_(d_eff_t.reshape(1, K))
+    W_hat_f32 = W_unperm.to(dtype=torch.float32).contiguous()
+    del W_unperm
 
     # Exact ordered FP64 distortion metrics
-    mse_val = layer_mse(W64.to(dtype=torch.float32), W_hat_f32)
-    nmse_val = layer_nmse(W64.to(dtype=torch.float32), W_hat_f32)
-    sqnr_val = sqnr_db(W64.to(dtype=torch.float32), W_hat_f32)
+    mse_val = layer_mse(W_ref_f32, W_hat_f32)
+    nmse_val = layer_nmse(W_ref_f32, W_hat_f32)
+    sqnr_val = sqnr_db(W_ref_f32, W_hat_f32)
+    del W_ref_f32
 
     srd_payloads = np.concatenate(srd_pay_parts, axis=0) if srd_pay_parts else np.zeros((0, K32, 3), dtype=np.uint32)
     srd_scales = np.concatenate(srd_scl_parts, axis=0) if srd_scl_parts else np.zeros((0,), dtype=np.float16)
@@ -1172,7 +1193,9 @@ def forward_srd3b_w4a4_gpu(
                 group_k128=True, had_n32=False, lib=lib,
             )
             y_rot[:, dst_base + q.dense_per_shard:dst_base + shard_n] = y_srd
+            del pay_s, tiles_s, sw_s, y_srd
 
+    del X_pad, A4_d, sA4_d, A8_d, sA8_d, tp_d
     # Epilogue (strict §5.3 order): had_n=32 -> sv -> scatter row_perm -> + mean_bias[orig_n]
     from .rotation import apply_output_unrotation
     sv_d = torch.from_numpy(q.sv.astype(np.float32)).to(dev)
