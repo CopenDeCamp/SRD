@@ -1,4 +1,4 @@
-# SRD Hybrid Quantization Blueprint (v2.2 — Signed `i4` & Group `K=128`): Partial W4A4 (`SRD-3b`) + W8A8 (`SRD-4b`) for RDNA 4 (`gfx1201`)
+# SRD Hybrid Quantization Blueprint (v2.3 — Signed `i4`, Group `K=128`, & 2-Pass N-band/QAD): Partial W4A4 (`SRD-3b`) + W8A8 (`SRD-4b`) for RDNA 4 (`gfx1201`)
 
 ## 1. 背景と設計方針
 
@@ -23,11 +23,11 @@
 
 ### ティア構成（現行スコープ）
 
-| ティア | 格納形式 | WMMA 実行 | N-band 保護 (`W8A8` Dense INT8) | 実効ペイロード bpw (scale 込目安) | 理論 WMMA 比 (`iu8`=1×) | 適用対象・ステータス |
+| ティア | 格納形式 | WMMA 実行 | N-band 保護 (`W8A8` Dense INT8) | 実効ペイロード bpw (メタ込目安) | 理論 WMMA 比 (`iu8`=1×) | 適用対象・ステータス |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| **SRD-3b** | 3.000 bpw SRD → `i4` | **W4A4** (`iu4`) | **~6%** | **3.30 bpw** (~3.40) | **1.89×** | **主力（実装対象）**：中盤〜後半の低 $\Delta\text{KL}$ 層（`q/k/v/o`, `gate/up`, 穏やかな `down_proj`） |
-| **SRD-4b** | 4.000 bpw SRD → `i8` | **W8A8** (`iu8`) | **~2%** | **4.08 bpw** (~4.11) | **1.00×** | **保護層（実装対象）**：先頭数層、ド末尾 1〜2 層、外れ値が厳しい `down_proj` |
-| **SRD-2.5b** | 2.500 bpw SRD → `u4` | W4A4 (`iu4`) | ~8% | 2.94 bpw (~3.05) | 1.85× | **凍結（Frozen）**：ベース 92% 側の精度リスクが高く QAD 必須のため見送り |
+| **SRD-3b** | 3.000 bpw SRD → `i4` | **W4A4** (`iu4`) | **8%（Pass 1）→ ボトルネック層のみ 10%（Pass 2）** | **3.40〜3.51 bpw** (~3.42〜3.53) | **1.85× / 1.82×** | **主力（実装済）**：中盤〜後半 MLP（`gate/up` 優先、穏やかな `down_proj`）。実測で `10%` が Top-1 スイートスポット（`12%` で飽和） |
+| **SRD-4b** | 4.000 bpw SRD → `i8` | **W8A8** (`iu8`) | **2%（Pass 1）→ ボトルネック層のみ 4%（Pass 2）**<br>*(先頭・超高感度層は `15%` → 足を引っ張る層のみ `25%`)* | **4.08〜4.16 bpw** (~4.10〜4.18)<br>*(25% 昇格層は 5.00 bpw)* | **1.00×** | **保護層（実装済）**：先頭 4 層、前半高感度層、末尾 2 層、Attention 全体、外れ値が厳しい `down_proj` |
+| **SRD-2.5b** | 2.500 bpw SRD → `i4` | W4A4 (`iu4`) | 12% 検証済 | 3.16 bpw (~3.18) | 1.79× | **凍結維持（PoC 検証済）**：`B2 (24b+8×7b)` で `14.01 dB` 達成も、12% Dense (`3.16 bpw`) で `SRD-3b 6% (3.30 bpw)` に Top-1 `-2.2 pt` 劣るため PTQ 主力は不採用（Draft / フル QAT 候補） |
 
 ---
 
@@ -120,10 +120,18 @@ uint32_t i4_hi8 = (t_hi8 + d_hi8) ^ 0x88888888u;
 * `SRD-3b` の 2-bit 4D ディザはグループあたり $4^4 = 256$ 通りしか存在しないため、LUT 近似を使わずブロック先頭で 1,024 スレッド並列に **`s_cost[4][256]`（`4 KiB` LDS、`col_weights_32` 対角 Hessian 重み対応）** を厳密事前計算する（[`src/srd_quark_plugin/kernels/srd3b.hip`](../src/srd_quark_plugin/kernels/srd3b.hip) `srd3b_encode_exact_kernel`、`VGPR=30/34, LDS=29.5 KiB, SPILL=0 B`）。
 * プリセットは `fast` を廃止し、**`quality`**（`G_lim=4096`、全 $2 \times 2^{22} \times 256$ 厳密最適、`16.76 dB` / `298k w/s`）と **`balanced`**（`G_lim=2048`、`16.59 dB` / `540k w/s`）の 2 構成とする（再実行差分 0）。
 
-### 3.5 保護設計と実効性能（N-band ~6% + LDLQ）
+### 3.5 保護設計と実効性能（N-band 8〜10% + LDLQ）
 
-* **実効ペイロード**：`0.94 × 3.0 + 0.06 × 8.0 = 3.30 bpw`（scale 込 ~3.40 bpw、EXL3-INT8 比 約 -16% 容量、Decode 帯域 `1.19×`）。
-* **Prefill WMMA 時間比**：`0.94 / 2.0 + 0.06 / 1.0 = 0.53` → **理論 `1.89×` 高速**。
+`Muse-Glimmer-1.5-30B` の代表 12 MLP モジュール（L18/L28/L38/L46、Hessian 3 帯域 `4096/2048`、`clip_a4=0.92`）での Dense 比率スイープ実測結果：
+
+| Dense 設定 | 実効 Dense | payload bpw | 理論 WMMA 比 | `W3A16` (`test`) KLD / Top-1 | **`W4A4` (`test.jsonl`) KLD / Top-1** | `W4A4` (`val_16k`) KLD / Top-1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **6% Dense** | ~6.1% | 3.30 bpw | 1.89× | `0.01323` / `96.69%` | `0.01811` / `95.86%` | — |
+| **8% Dense（Pass 1 既定）** | 8.04% | **3.402 bpw** | **1.85×** | `0.01309` / `96.67%` | `0.01737` / **`96.28%`** | `0.01482` / `95.87%` |
+| **10% Dense（Pass 2 推奨）** | 10.23% | **3.512 bpw** | **1.82×** | `0.01321` / **`97.17%`** | `0.01713` / **`96.62%`** | `0.01464` / **`96.07%`** |
+| **12% Dense** | ~12.1% | 3.60 bpw | 1.79× | `0.01313` / `97.10%` | `0.01672` / `96.58%` | — |
+
+* **選定根拠**：`W3A16` KLD は 6%〜12% でほぼ横ばいだが、`W4A4` では高感度行を `W8A8`（A8 活性化）側へ退避する効果が `6% → 10%` で大きく効き、`10% → 12%` で Top-1 が完全に頭打ちになる。したがって **帯域重視の Pass 1 は `8%`（`3.40 bpw` / `1.85×`）、精度重視の Pass 2 は `10%`（`3.51 bpw` / `1.82×`）** を標準とする。
 
 ---
 
@@ -143,7 +151,7 @@ uint32_t i4_hi8 = (t_hi8 + d_hi8) ^ 0x88888888u;
 ### 5.1 3 帯 N-banding ポリシーとアライメント規則
 
 * **帯構成**：Hessian 出力行感度 $\mathrm{diag}(H_O)$ の高い上位行から順に、以下の 3 帯へ割り当てる：
-  1. **Dense INT8 (`W8A8`) 保護帯**：`SRD-3b` 層は ~6%、`SRD-4b` 層は ~2%。
+  1. **Dense INT8 (`W8A8`) 保護帯**：`SRD-3b` 層は **8%（Pass 1 既定）→ ボトルネック層のみ 10%（Pass 2）**、`SRD-4b` 層は **2%（Pass 1 既定）→ ボトルネック層のみ 4%（Pass 2）**、先頭・超高感度層は **15% → Pass 1 QAD で足を引っ張る層のみ 25%**（極小 `k/v` で致命的な場合のみ最大 `100%` 可）。`SRD-4b`（`config.py` `--layer-override`）および `SRD-3b`（`srd3b_worker.py` `layer_overrides`）の双方で層別 `dense_top_frac` 指定に完全対応済み。
   2. **`quality` 帯**：残余 SRD 行の上位 **20%**（`k_grid=2, K_g_target=768, refine_M=4`）。
   3. **`balanced` 帯**：残余 SRD 行の残り **80%**（`k_grid=2, K_g_target=512, refine_M=4`）。
   * 本番では **`quality : balanced = 1 : 4`（`0.20 : 0.80`）** を既定とし、`fast` プリセットは不使用。SRD 帯内部の行順序は既定 `n_band_srd_row_order = "orig"` で元の行順を保持する。
@@ -178,16 +186,54 @@ Column-parallel 層（`q/k/v`, `gate/up` 等）を TP=2 で出力行分割した
 
 ---
 
-## 6. 層別割り当てアルゴリズム（`Muse-Glimmer-1.5-30B` 感度ベース部分 W4A4）
+## 6. 層別割り当てアルゴリズムと 2-Pass 構築方針（`Muse-Glimmer-1.5-30B`）
 
-Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中盤〜後半が低い「U 字型」** になる特性を利用し、`models/meta-models/Muse-Glimmer-1.5-30B`（テキスト部 52 層 × 8 線形射影 = 416 Linear）に対して貪欲法で安全に `SRD-3b (W4A4)` の比率を最大化する。
+Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中盤〜後半が低い「U 字型」** になる特性を利用し、`models/meta-models/Muse-Glimmer-1.5-30B`（テキスト部 52 層 × 8 線形射影 = 416 Linear、`sliding_attention` × 39 + `full_attention` × 13）に対して `SRD-3b (W4A4)` と `SRD-4b (W8A8)` を振り分ける。
 
-1. **単層 $\Delta\text{KL}$ スキャン**：全 52 層を BF16 / `SRD-4b (W8A8)` としたベースラインから、1 モジュールずつ `SRD-3b (W4A4, group K=128) + 6% W8A8` に差し替えたときの出力ロジット $\Delta\text{KL}_\ell$ を検証セットで計測（[`scripts/step3_muse_glimmer_scan.py`](../scripts/step3_muse_glimmer_scan.py)）。
-2. **FLOP 効率基準（$\Delta\text{KL}_\ell / \text{params}_\ell$）での貪欲割り当てとガードレール**：
-   * **Step 3 実測からの重要知見**：素の $\Delta\text{KL}_\ell$ 昇順で並べると、パラメータ比が極小の `k_proj`/`v_proj`（`1.7 M`、`dKL/Gparam ≈ 0.81〜0.89`）が先に入り KL 予算を消費してしまう一方、`mlp.gate_proj` / `mlp.up_proj` / `mlp.down_proj`（各 `132.9 M`、`dKL/Gparam ≈ 0.020〜0.025`）は **FLOP あたり KL コストが約 36〜44 倍優れる**。したがって、**Attention（特に `k_proj`/`v_proj`/`o_proj`）は `SRD-4b (W8A8)` 保護とし、中盤〜後半（特に Layer 14〜49）の MLP（`mlp.gate_proj`/`mlp.up_proj` 優先）から $\Delta\text{KL}_\ell / \text{params}_\ell$ 昇順に `SRD-3b (W4A4)` へ割り当てる**。
-   * 固定保護枠：テキスト部の先頭 **Layer 0〜3**（実測では Layer 4〜13 も高感度）、最終 **Layer 50〜51**、および高感度モジュール（`L5/L6/L9/L13` の MLP・`L19 o_proj` 等）は **`SRD-4b (W8A8)`** に固定。`embed_tokens`・`lm_head`・Vision 50 層は非量子化（`vision.safetensors` 分離）。
-   * 残余モジュールを $\Delta\text{KL}_\ell / \text{params}_\ell$ 昇順に **`SRD-3b (W4A4)`** へ切り替え、独立テストセットでの **Top-1 一致率が `>= 94.5%`** を割る直前で停止する。
-3. **目標バランス**：テキスト部 416 Linear の **50〜60%**（特にパラメータ比率の大きい `mlp.gate_proj` / `mlp.up_proj` `6656×19968` および穏やかな `mlp.down_proj` `19968×6656`）を `SRD-3b (W4A4)` に乗せられれば、Prefill の Linear 全体で **`1.3×〜1.4×`** の明確な実測加速と **約 10% 前後の VRAM 削減** を QAT なしで両立できる。
+### 6.1 割当原則（Step 3・Step A・Step B の実測知見）
+
+1. **FLOP 効率基準（$\Delta\text{KL}_\ell / \text{params}_\ell$）での割当**：素の $\Delta\text{KL}_\ell$ 昇順では極小の `k_proj`/`v_proj`（`1.7 M`、`dKL/Gparam ≈ 0.81〜0.89`）が KL 予算を消費してしまう一方、`mlp.gate_proj` / `mlp.up_proj` / `mlp.down_proj`（各 `132.9 M`、`dKL/Gparam ≈ 0.020〜0.025`）は **FLOP あたり KL コストが約 36〜44 倍優れる**。したがって **Attention 全体は `SRD-4b (W8A8)` 保護とし、中盤〜後半（Layers 14〜49）の MLP（`gate/up_proj` 優先＋穏やかな `down_proj`）を $\Delta\text{KL}_\ell / \text{params}_\ell$ 昇順に `SRD-3b (W4A4)` へ割り当てる**。
+2. **PTQ 天井と 50% W4A4 到達条件**：Step A により、50% params（105 モジュール）では **`W16A4`（重み無劣化＋A4 のみ）だけでも `test.jsonl` Top-1 = `92.65%` / `val_16k` = `94.21%`** と PTQ 天井に突き当たることが判明済み。さらに Step B でコード凍結・小バッチの軽量 QAD のみでは 50% W4A4 を `Top-1 ≥ 94.5%` に届かせるのが構造的に厳しいことも確認された。
+   * したがって **Pass 1（軽量ベースライン＋ボトルネック特定）→ Pass 2（ボトルネック層の N-band 引き上げ＋フル STE QAD）** の 2 段階フローで **最終 W4A4 適用率 50%（Top-1 ≥ 94.5%）** を狙う。
+
+---
+
+### 6.2 Pass 1：軽量ベースライン構築（低め N-band ＋ スケール中心の軽量 QAD）
+
+* **目的**：容量・速度寄りの初期設定で E2E を通し、層別の残差誤差・地雷 `down_proj` 等のボトルネック層を実測で特定する。
+* **量子化後チューニング**：**軽量 QAD**（SRD コード完全凍結・**`W_dense` 凍結**・**BOS 整合**・`srd_scales` / `sv` / `su_whitened` / `mean_bias` / `clip_ratio_a4` / `RMSNorm` 中心）。
+
+| テキスト層範囲 | Attention (`q, k, v, o, gate`) | MLP (`gate, up, down`) | 備考 |
+| :--- | :--- | :--- | :--- |
+| **Layers 0〜3**<br>（先頭 4 層） | **SRD-4b**（W8A8）固定<br>・ベース **`2%`** Dense（`4.08 bpw`）<br>・前半重要層（`o_proj` / FullAttn）：**`15%`** Dense（`4.60 bpw`） | **SRD-4b**（W8A8）固定<br>・`gate/up_proj`：**`2%`** Dense<br>・`down_proj`：**`15%`** Dense（`4.60 bpw`） | 固定保護枠（[`step3_muse_glimmer_scan.py`](../scripts/step3_muse_glimmer_scan.py) `--protect-head 4`）。まずは 15% 保護でベースラインを計測。 |
+| **Layers 4〜13**<br>（前半 10 層） | **SRD-4b**（W8A8）保護<br>・ベース **`2%`** Dense<br>・前半の超高感度 FullAttn：**`15%`** Dense | **SRD-4b**（W8A8）保護<br>・ベース **`2%`** Dense<br>・超高感度層（`L5/L6/L9/L13`）：**`15%`** Dense | 実測で高感度と判明した領域。W4A4 は適用せず `SRD-4b` で保持。 |
+| **Layers 14〜49**<br>（中〜後半 36 層） | **SRD-4b**（W8A8）保護推奨<br>・ベース **`2%`** Dense（`4.08 bpw`）<br>・超高感度層（`L19 o_proj` 等）：**`15%`** Dense | **SRD-3b**（W4A4 + Hessian 3 帯域）主力適用対象<br>・Dense INT8：**`8%`**（`3.40 bpw` / 理論 WMMA `1.85×`）<br>・`gate/up_proj` 優先、穏やかな `down_proj` を $\Delta\text{KL}/\text{params}$ 昇順に割当 | 現実的な初期目標は全テキストパラメータの **`25〜35%`** を SRD-3b 化（Top-1 ≥ 94.5% ラインを確認しつつボトルネック層を抽出）。<br>※Plan A：Col-parallel は `dense_shards=2`、Row-parallel は `1`。 |
+| **Layers 50〜51**<br>（末尾 2 層） | **SRD-4b**（W8A8）固定<br>・ベース **`2%`** Dense（出力射影は必要に応じ `8%`） | **SRD-4b**（W8A8）固定<br>・ベース **`2%`** Dense（`down_proj` は必要に応じ `8%`） | 固定保護枠（`--protect-tail 2`）。 |
+
+> **Pass 1 全体 bpw 目安**：SRD-3b 適用率 **30%** でテキスト部平均 **約 `3.92 bpw`**（メタ込 `~3.94 bpw`）。
+
+---
+
+### 6.3 Pass 2：ボトルネック選択強化＆本番仕上げ（該当層のみ N-band 引き上げ ＋ フル STE QAD）
+
+* **目的**：Pass 1（軽量 QAD 後）の層別誤差解析で **明らかに足を引っ張っているボトルネック層だけを選択的に引き上げ**、フル STE により W3/A4 全体へネットワークを協調適応させて **W4A4 適用率 50% かつ Top-1 ≥ 94.5%**（目標 KLD `~0.025〜0.032`）を達成する。
+* **基本原則**：**無条件の一律引き上げは行わない**。Pass 1 QAD 後に問題のない層は Pass 1 の低い N-band（SRD-3b `8%` / SRD-4b `2%` / 先頭・高感度 `15%`）をそのまま維持し、**ボトルネックと判定された層のみ**下記の上限枠へ昇格させる。
+* **量子化後チューニング**：**フル STE QAD**（`calibration_corpus_sidecar_v7.tar.xz` 94.6M tok から **20M〜50M tok** 使用）。
+
+| テキスト層範囲 | Attention (`q, k, v, o, gate`) | MLP (`gate, up, down`) | 引き上げ条件・備考 |
+| :--- | :--- | :--- | :--- |
+| **Layers 0〜3**<br>（先頭 4 層） | **SRD-4b**（W8A8）固定<br>・基本は Pass 1 維持（ベース `2%` / 重要層 `15%`）<br>・**ボトルネック層のみ**：ベース `2% →` **`4%`**、重要層（`o_proj` / FullAttn）`15% →` **`25%`**（`5.00 bpw`、致命的な極小 `k/v` のみ最大 `100%`） | **SRD-4b**（W8A8）固定<br>・基本は Pass 1 維持（`gate/up 2%`, `down 15%`）<br>・**ボトルネック層のみ**：`gate/up` → **`4%`**、`down_proj` → **`25%`**（`5.00 bpw`） | **必ず 25% にするのではなく**、Pass 1 QAD で明確に足を引っ張っている層だけを `15% → 25%` へ引き上げる。 |
+| **Layers 4〜13**<br>（前半 10 層） | **SRD-4b**（W8A8）保護<br>・基本は Pass 1 維持（`2%` / 高感度 `15%`）<br>・**ボトルネック層のみ**：ベース → **`4%`**、超高感度 FullAttn → **`25%`** | **SRD-4b**（W8A8）保護<br>・基本は Pass 1 維持（`2%` / 高感度 `15%`）<br>・**ボトルネック層のみ**：ベース → **`4%`**、超高感度層（`L5/L6/L9/L13` 等）→ **`25%`** | Pass 1 QAD 後の層別残差で足を引っ張る層だけを選択的に昇格。 |
+| **Layers 14〜49**<br>（中〜後半 36 層） | **SRD-4b**（W8A8）保護<br>・基本は Pass 1 維持（`2%` / `L19 o_proj` 等 `15%`）<br>・**ボトルネック層のみ**：ベース → **`4%`**、超高感度層 → **`25%`** | **SRD-3b**（W4A4 + Hessian 3 帯域）主力適用対象<br>・基本は Pass 1 の **`8%`** 維持（`3.40 bpw` / `1.85×`）<br>・**ボトルネック層のみ** **`8% → 10%`** へ引き上げ（`3.51 bpw` / `1.82×`） | フル STE により `W16A4` PTQ 天井（`92.65%`）を超えられるため、**SRD-3b 適用率 `35〜50%`（本命 50%、Top-1 ≥ 94.5%）** を目標とする。<br>※極端に A4 耐性の低い地雷 `down_proj` は Pass 1 結果に基づき `SRD-4b` へ逃がし、`gate/up` 側で比率を補う。 |
+| **Layers 50〜51**<br>（末尾 2 層） | **SRD-4b**（W8A8）固定<br>・基本は Pass 1 維持（`2%`）<br>・**ボトルネック層のみ**：ベース → **`4%`**、出力射影 → **`8〜15%`** | **SRD-4b**（W8A8）固定<br>・基本は Pass 1 維持（`2%`）<br>・**ボトルネック層のみ**：ベース → **`4%`**、`down_proj` → **`8〜15%`** | Pass 1 QAD でロジット直前の劣化要因になっている場合のみ引き上げ。 |
+
+> **Pass 2 全体 bpw 目安**：ボトルネック層のみの選択引き上げにより、SRD-3b 適用率 **50%** 時のテキスト部平均は **約 `3.80〜3.92 bpw`**（上限まで広く引き上げた場合でも `~3.92 bpw`、メタ込 `~3.95 bpw` 以下）に収まります。
+
+#### Pass 2 フル STE QAD の実装ガードレール（4 × R9700 / 128 GB VRAM）
+
+1. **高ランク LoRA（`r=64〜128`）＋ マージ型 STE**：30B フル AdamW は VRAM 128 GB に収まらないため、全層への高ランク LoRA ＋ 全 `RMSNorm` / スケール / `clip_a4` 更新で実機と同一の `group K=128` A4 ＋ 3-bit 疑似量子化 STE を回し（20M〜50M tok）、学習後に重みへマージする。
+2. **2 段仕上げ（再量子化ショック回収）**：マージ済み重みを実 SRD-3b（Hessian 3 帯域 + 10% Dense + LDLQ）へ最終再量子化した後、**SRD-3b コード完全凍結**でスケール・`clip_a4`・`RMSNorm`・残余 SRD-4b 側のみ数 M トークン仕上げ蒸留する。
+3. **BOS 整合と大バッチ（Step B 教訓）**：`train` シーケンスにも評価と同じ `<bos>` を整合付与（または先頭トークンを loss マスク）し、gradient accumulation で **実効バッチ `64K〜256K tok`** を確保して小バッチ過学習を防ぐ。
 
 ---
 
@@ -196,15 +242,19 @@ Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中�
 | Step | 状態 | マイルストーン | 完了条件（Go / No-Go ゲート） / 実測結果 |
 | :--- | :---: | :--- | :--- |
 | **Step 1** | **済 (GO)** | `iu4` レーン単位行列テスト ＋ `SRD-3b → i4` + `group K=128` + `had_n=32` マイクロベンチ | `v_wmma_i32_16x16x32_iu4` 連続レーン確定、`K=5120, N=10240`, `M=512..8192` で `SRD-4b (iu8)` 比 **`1.73×〜2.10×`** 実測、`group K=128 (MT=2)` で **`VGPR=171, LDS=512 B, SPILL=0 B`**、全 6 構成 **`max_diff=0`** |
-| **Step 2** | **済 (GO)** | `SRD-3b` 厳密エンコーダ（`s_cost[4][256]` + `per8 d_u2` + `i4` + LDLQ + 6% N-band + `1:4` + §2 白色化 + Plan A） | 独立ホールドアウト 2,048b で **`quality 16.76 dB`** / **`balanced 16.59 dB`**（目標 `>= 16.5 dB` 達成）、合成 `channel_outliers` **`20.17 dB`** / `swiglu_down_proj` **`20.58 dB`**（W4A4 `group K=128`）、全 71 テスト通過 |
-| **Step 3** | **スキャン済（要 FLOP 効率再評価 / Step 5 検討）** | `Muse-Glimmer-1.5-30B` 層別 $\Delta\text{KL}$ スキャン & 部分 W4A4 構築 | Layer 4〜49 全 368 モジュールの実 `SRD-3b` W4A4 単層 $\Delta\text{KL}$ を完了（[`step3_muse_glimmer_30b_scan.json`](../research/results/step3_muse_glimmer_30b_scan.json)）。素の $\Delta\text{KL}$ 順では `Top-1 >= 94.5%` が `125/416 mods (30.0% mods / 8.3% params, Top-1=94.55%, KLD=0.03164)`、88.5% W4A4 でも `PPL +0.66%` / `Top-5 98.41%`（`Top-1 84.95%`）。**`dKL/params` 順なら同 KL 予算で 2〜4× のパラメータ比率を W4A4 化可能**と判明（次は `dKL/params` 順＋本番 `quality/balanced` での実測および Step 5 QAD 判定へ） |
-| **Step 4** | 未着手 | `Muse-Glimmer-1.5-30B` E2E A/B ベンチ（Hybrid W4A4+W8A8 vs `SRD-4b` 全層 / BF16） | 大バッチ Prefill (`8192×2`) と Decode (`M=1..16`) の双方で速度・VRAM・KLD・Top-1 一致率を実測比較（TP=1 / Plan A TP=2） |
-| **Step 5 (Opt)** | 未着手 | N-band 凍結 QAD（KL 蒸留） | Step 3 で W4A4 適用率が 40% 未満に留まった場合のみ、N-band 6%＋スケール/クリップの軽量 QAD で適用率を押し上げる |
+| **Step 2** | **済 (GO)** | `SRD-3b` 厳密エンコーダ（`s_cost[4][256]` + `per8 d_u2` + `i4` + LDLQ + N-band + `1:4` + §2 白色化 + Plan A + 層別 `dense_top_frac`） | 独立ホールドアウト 2,048b で **`quality 16.76 dB`** / **`balanced 16.59 dB`**（目標 `>= 16.5 dB` 達成）、合成 `channel_outliers` **`20.17 dB`** / `swiglu_down_proj` **`20.58 dB`**、層別 `dense_top_frac` オーバーライド実装済（`srd3b_worker.py` / `config.py`） |
+| **Step 3** | **済** | `Muse-Glimmer-1.5-30B` 層別 $\Delta\text{KL}$ スキャン | Layer 4〜49 全 368 モジュールの実 `SRD-3b` W4A4 単層 $\Delta\text{KL}$ 完了（[`step3_muse_glimmer_30b_scan.json`](../research/results/step3_muse_glimmer_30b_scan.json)）。`dKL/params` 順で MLP が Attention 比 36〜44× 高効率と確定 |
+| **Step A** | **済** | 50% W4A4 劣化分解（`W16A4` vs `W3A16` vs `W4A4`）＋ Dense 比率スイープ（6% / 8% / 10% / 12%） | 50% params で `W16A4 (clip=0.92)` のみで `test` Top-1 `92.65%` / `val_16k` `94.21%`、`W4A4` PTQ は `89.11%`（`G=256, 6%`）。12 モジュール Hessian 3 帯域スイープで **`10%` Dense（`3.51 bpw`, `96.62%`）がスイートスポット（`12%` で飽和）**、帯域重視時は **`8%`（`3.40 bpw`, `96.28%`）** と確定 |
+| **Step B** | **済** | 50% W4A4 ミニ QAD パイプライン＆実機一致検証 | 4-GPU LPT 並列量子化（`328.9s` / OOM ゼロ）および QAD-sim → 実機 `gfx1201` `iu4` WMMA 書き戻しの一致（KLD 差 `0.0007〜0.0010`）を 100% 検証完了。一方、`W_dense` 小バッチ更新の過学習と BOS ミスマッチを特定し、**Pass 1（`W_dense` 凍結・BOS 整合）→ Pass 2（フル STE）** の 2-Pass 設計へ反映 |
+| **Pass 1** | 未着手 | 軽量ベースライン構築（SRD-3b 8% / SRD-4b 2% / 前半・高感度 15% ＋ `W_dense` 凍結軽量 QAD） | 25〜35% W4A4 で Top-1 ≥ 94.5% ラインを確認し、Pass 2 向けの層別ボトルネック一覧を確定 |
+| **Pass 2** | 未着手 | ボトルネック層のみ選択引き上げ（SRD-3b `8→10%` / SRD-4b `2→4%` / 前半・高感度 `15→25%`、非ボトルネックは Pass 1 維持）＋ フル STE QAD ＋ 最終再量子化＆仕上げ QAD | **W4A4 適用率 50%（全体 ~3.80〜3.92 bpw）で独立 `test.jsonl` / `val_16k` 双方 Top-1 ≥ 94.5%** を達成し、`shelf` E2E A/B ベンチ（Prefill `8192×2` / Decode `M=1..16`）で実測優位を確定 |
 
 ---
 
 ## 8. 凍結事項：`SRD-2.5b`（2.500 bpw W4A4）の扱い
 
-* **現状**：**一旦凍結（Frozen）**。
-* **凍結理由**：ベース 92% 側の重み精度が `~12.2–13.5 dB` 帯に落ちるため、PTQ ベースで Top-1 `94.5%` ラインを維持するリスクが高い。
-* **再開条件**：Step 1〜4 で `SRD-3b` ハイブリッドの実測優位が確立し、かつ Step 5 の **N-band 凍結 QAD** によって低ビット層の KL 回収パイプラインが運用可能になった段階で、中盤〜後半の特に感度が低い層（または Draft / Speculative モデル）向けに追加検討する。
+* **現状**：**PTQ 主力としては凍結維持（PoC 検証済）**。
+* **PoC 実測結果（`Muse-Glimmer-1.5-30B`、Hessian 3 帯域 + 12% Dense = `3.16 bpw` payload）**：
+  * ガウス `N(0,1)` 比較では `B2`（`24b` split-seed `7|10|7` + `8×7b`, `P=128`）が **`14.01 dB`**（`14.8M w/s`・SRD-3b 比 ~50× 高速）、バイト整列版 `C2`（`16b 4|8|4` + `8×8b`, `P=256`）が **`13.94 dB`**（`30.9M w/s`）を達成。
+  * しかし `Muse-Glimmer-1.5-30B` 実機評価では、12% Dense（`3.16 bpw`, WMMA `1.79×`）でも 12 モジュール `W4A4` Top-1 `95.13%`（`C2`: `95.36%`）、25% 適用 `91.20%`、35% 適用 `88.74%`、**50% 適用 `86.93%`（KLD `0.1378`）** に留まり、同帯域の **`SRD-3b + 6% Dense`（`3.30 bpw`, WMMA `1.89×`, 50% `89.11%`, KLD `0.1067`）に精度・速度ともに劣る**ことが確定（88% 本体側の重み誤差増加を Dense 倍増では相殺できない）。
+* **再開・転用条件**：50% 適用でも PPL 劣化は `+0.44%`（`8.294 → 8.331`）・Top-5 `99.17%` と安定しておりエンコードも極めて高速なため、PTQ 主力ではなく **Speculative Decoding 用 Draft モデル**、あるいは **Pass 2 フル STE QAT パイプライン確立後の超低ビット実験ティア** としてのみ検討対象に残す。
