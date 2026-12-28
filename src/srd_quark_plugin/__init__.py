@@ -18,6 +18,7 @@ from .capture import (
     ActivationCapture,
     CaptureResult,
     capture_activations,
+    capture_to_act_mean_std,
     capture_to_act_rms,
     capture_to_hessians,
     load_capture,
@@ -138,9 +139,17 @@ from .plugin import (
     SRD_ALGO_CONFIG_MAP,
     SRD_ALGO_NAME,
     build_default_algo_config_map,
-    register_srd_plugin,
 )
 from .processor import SRDProcessor
+from .qad import (
+    QADConfig,
+    TunableSRDLinear,
+    WrappedSRDRecord,
+    run_qad_distillation,
+    sequence_chunked_topk_kl_loss,
+    unwrap_and_round_qad,
+    wrap_model_for_qad,
+)
 from .rotation import (
     ALLOWED_HADAMARD_PAIRS,
     apply_hadamard_left_f64,
@@ -214,6 +223,18 @@ from .srd3b import (
     wmma_gemm_srd3b_fused,
     wmma_gemm_srd3b_i32,
 )
+from .srd3b_worker import (
+    DEFAULT_COL_PARALLEL_MODS,
+    DEFAULT_MOD_TO_STREAM,
+    PackedSRD3BModule,
+    SRD3BQuantSpec,
+    StreamLDLCache,
+    WorkStealingStats,
+    dispatch_work_stealing,
+    parallel_quantize_srd3b_modules,
+    quantize_srd3b_module_on_device,
+    resolve_worker_devices,
+)
 from .streaming import (
     MOE_DEFAULT_EXCLUDE_PATTERNS,
     LazyHFModelHandle,
@@ -224,6 +245,8 @@ from .streaming import (
     quantize_model_streaming,
 )
 from .teacher import (
+    TEACHER_FORMAT_TOPK_V1,
+    TEACHER_FORMAT_V1,
     build_teacher,
     hash_tensor,
     input_device,
@@ -234,9 +257,6 @@ from .teacher import (
 )
 
 __version__ = "0.1.0"
-
-# Auto-register with AMD Quark when available (non-fatal in standalone mode).
-register_srd_plugin(strict=False)
 
 __all__ = [
     "__version__",
@@ -252,13 +272,20 @@ __all__ = [
     "SRDStackedLinear",
     "SRDProcessor",
     "build_default_algo_config_map",
-    "register_srd_plugin",
     # Streaming sequential quantizer & multi-GPU helpers
     "DeviceQuantContext",
     "LazyHFModelHandle",
     "MOE_DEFAULT_EXCLUDE_PATTERNS",
     "StreamingResult",
     "finetune_decoder_block",
+    # QAD (fixed-code continuous-parameter distillation)
+    "QADConfig",
+    "TunableSRDLinear",
+    "WrappedSRDRecord",
+    "run_qad_distillation",
+    "sequence_chunked_topk_kl_loss",
+    "unwrap_and_round_qad",
+    "wrap_model_for_qad",
     "build_device_quant_contexts",
     "export_streaming_checkpoints",
     "find_decoder_blocks",
@@ -379,6 +406,17 @@ __all__ = [
     "unpack_t_nibble_u16",
     "wmma_gemm_srd3b_fused",
     "wmma_gemm_srd3b_i32",
+    # Multi-GPU work-stealing SRD-3b quantization worker
+    "DEFAULT_COL_PARALLEL_MODS",
+    "DEFAULT_MOD_TO_STREAM",
+    "PackedSRD3BModule",
+    "SRD3BQuantSpec",
+    "StreamLDLCache",
+    "WorkStealingStats",
+    "dispatch_work_stealing",
+    "parallel_quantize_srd3b_modules",
+    "quantize_srd3b_module_on_device",
+    "resolve_worker_devices",
     # Ordered numeric contract & compiled backends (+ opt-in order-relaxed helpers)
     "VALID_MATH_MODES",
     "Blocked",
@@ -420,7 +458,10 @@ __all__ = [
     "CaptureResult",
     "Document",
     "TAIL_POSITIONS",
+    "TEACHER_FORMAT_TOPK_V1",
+    "TEACHER_FORMAT_V1",
     "aggregate",
+    "capture_to_act_mean_std",
     "compare",
     "evaluate_model",
     "file_sha256",

@@ -48,7 +48,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from srd_quark_plugin.corpus import read_corpus, split_hash  # noqa: E402
 from srd_quark_plugin.hf_model import load_unquantized_model  # noqa: E402
-from srd_quark_plugin.teacher import build_teacher, input_device, save_teacher  # noqa: E402
+from srd_quark_plugin.teacher import (  # noqa: E402
+    TEACHER_FORMAT_TOPK_V1,
+    TEACHER_FORMAT_V1,
+    build_teacher,
+    input_device,
+    save_teacher,
+)
 
 
 def main(argv=None) -> int:
@@ -63,6 +69,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-memory-gib", type=float, default=27.0)
     parser.add_argument("--logits-dtype", default="float16", choices=("float16", "float32"))
     parser.add_argument("--no-logits", action="store_true")
+    parser.add_argument("--top-k", type=int, default=0, help="If >0, store compact axioq_teacher_topk_v1 cache")
     args = parser.parse_args(argv)
 
     documents = []
@@ -103,12 +110,13 @@ def main(argv=None) -> int:
         device=input_device(model, torch.device("cuda:0")),
         logits_dtype=torch.float16 if args.logits_dtype == "float16" else torch.float32,
         store_logits=not args.no_logits,
+        top_k=args.top_k,
         parts_dir=parts,
         progress=lambda message: print(message, flush=True),
     )
     eval_seconds = time.time() - started
 
-    payload["format"] = "axioq_teacher_v1"
+    payload["format"] = TEACHER_FORMAT_TOPK_V1 if args.top_k > 0 else TEACHER_FORMAT_V1
     payload["model"] = str(Path(args.model).resolve())
     payload["partitions"] = list(args.partitions)
     payload["max_length"] = args.max_length
@@ -122,6 +130,8 @@ def main(argv=None) -> int:
         json.dumps(
             {
                 "out": str(out),
+                "format": payload["format"],
+                "top_k": int(args.top_k),
                 "documents": len(payload["documents"]),
                 "tokens": payload["tokens"],
                 "file_gib": round(out.stat().st_size / 2**30, 2),
