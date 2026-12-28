@@ -1,164 +1,138 @@
-# SRD-rd2 KV キャッシュ量子化仕様書（3-bit / 4-bit / 5-bit 対応・非 Trellis 10-bit Seed 仕様）
+# SRD-rd2 KV キャッシュ量子化仕様書（v3.0：非対称 K-INT8 / V-FP16 Direct8D ＋ 平均引き・$\sqrt{\sigma}$ 白色化仕様）
 
-- **文書ステータス**: Draft v2.1（非 Trellis・状態遷移ゼロ・10-bit ブロック seed 仕様／机上ガウシアン＆RHT-256 MSE・`gfx1201` 静的 ISA・Encode 実測スループット・全 6 構成 GPU 融合 WMMA bit 一致検証済み）
+- **文書ステータス**: v3.0（非 Trellis・状態遷移ゼロ・10-bit ブロック seed・`varlock_em` Direct8D 残差テーブル・平均引き＋$\sqrt{\sigma}$ 白色化・`k4v4`/`k4v3`/`k3v3` 最適コスパ構成／独立 65,536 座標 Gaussian・非均一 4 分布・Attention E2E・全構成ゼロキャリー網羅検証・`gfx1201` 実機 Encode A/B & 融合 $Q K^\top$/$P V$ WMMA 検証済み）
 - **対象ハードウェア**: AMD RDNA4（`gfx1201` / Wave32、`v_wmma_i32_16x16x16_iu8`・`v_wmma_f32_16x16x16_f16`）
 - **対象用途**: LLM 推論用 Paged KV キャッシュ（オンライン並列符号化＋圧縮状態直読 WMMA Attention）
 
 ---
 
-## 1. 概要と設計目標
+## 1. 概要と最良コスパ構成（`k4v4` / `k4v3` / `k3v3`）
 
-**SRD-rd2（SRD-2VQ）** は、[SRD（重み量子化仕様）](srd.md) と同型の **「非 Trellis・状態遷移なし（完全独立または 1 段 2-half 分割）＋無桁上がり SWAR ディザ加算＋並列 stateless 復号」** を **2 次元ベクトル量子化（2VQ）** へ適用し、**3-bit / 4-bit / 5-bit** の全レートで超軽量オンライン KV キャッシュ量子化を実現する固定レートコーデックである。
+**SRD-rd2（SRD-2VQ）v3.0** は、非 Trellis・状態遷移ゼロの 16 要素独立 2D ベクトル量子化（v2.1 と **100% 同一の物理バイナリレイアウト・bpc**）を基盤としつつ、実測検証に基づき次の 4 つの改良を統合した KV キャッシュ量子化仕様である。
 
-4 段 Trellis（Viterbi DP・バックトラック）を完全撤廃し、グループスケールの代わりに **`+0.125 bpc`（16 要素ブロックあたり +2 bit）をブロック seed 側（`8b → 10b`）へ配分**することで、**単一 FP16 スケール（WMMA 一気通し）を維持したまま、状態遷移ゼロで旧 4 段 Trellis を全レートで上回る精度**と超高速オンライン符号化を両立する。
+1. **平均引き ($\mu$) ＋ $\sqrt{\sigma}$ 白色化 ＋ RHT-256/128 前処理（追加 KV バイト `0 B`）**：
+   - 非均一ガウシアン分布に対し Cauchy-Schwarz 最適な $d_j = \sqrt{\sigma_j}$（Key 側は $Q$ 統計併用時 $d_{K,j} = \sqrt{\sigma_{K,j}/\sigma_{Q,j}}$）とチャネル平均引き $\mu$ を適用し、死んだチャネルの暴走を防ぐ下限クランプ $\sigma_{\mathrm{floor}} = 0.05\,\sigma_{\mathrm{med}}$ を設ける。
+   - **Key 側の平均引き補正項 $q^\top \mu_K$ は Softmax シフト不変性により推論時計算が完全ゼロ**、**Value 側も $\sum_t p_t = 1$ により出口 1 FMA（$O(1)$）のみ**で厳密に閉じる。非均一ガウシアン MSE を **`-35.9%〜-84.2%`**、Attention Softmax KL を **`-66.0%〜-70.7%`** 削減する。
+2. **非対称 K-INT8 / V-FP16 `Direct8D` 残差テーブル（`__umul24` ハッシュ全廃）**：
+   - `indep5`（5-bit = 32 候補）・`ov424`（6-bit = 64 候補）の狭い half-seed 空間では擬似乱数 SWAR ディザのハズレ率と矩形形状ロスが大きい。本仕様では分散維持型・反相関 8D 残差 EM（`varlock_em`）で最適化した 8 要素残差テーブル `Td_8w[32]` / `[64]` を LDS に直接常駐させる。
+   - **Key 側（$Q K^\top$ `iu8` WMMA）**：`uint2`（`256 B` / `512 B` LDS）を `ds_load_b64` 1 発で取得してゼロキャリー `u8x4` 加算。32 次元内ループ `VALU 46 → 37`（`-20%`）、`gfx1201` 実測 **`1.07×`** 高速化、全組み合わせで `exhaustive_diff = 0`。
+   - **Value 側（$P V$ `f16` WMMA）**：`Tp_h2` + `Td_h8`（`half2×4`、`640 B〜1.5 KiB` LDS）を `ds_load_b128` 1 発＋`v_pk_add_f16` 1 命令で `v_wmma_f32_16x16x16_f16` の `v8f16` へ直結。`u8 → f16` 変換と `-128` バイアス除去を完全廃止し、`VALU 110 → 37`（`-66%`）、`gfx1201` 実測 **`1.51×`（4-bit）/ `1.86×`（3-bit）** 高速化。
+3. **実最大表現半径に基づく厳密動的クリップ安全弁（§4.2）**：
+   - 旧 v2.1 の `amax / 127.0` ガードは 4-bit コードブックの実最大表現整数（`~80〜107`）と乖離しており、残存スパイクで大規模クリップを生じていた。v3.0 では各レートの実最大表現値（`max_rec_int` / `max_rec`）を分母に採用し、`7σ` スパイク MSE を **`-59%〜-61%`** 改善する。
+4. **Encode 速度退行ゼロ**：
+   - オンライン Encode では `Td_8w`（512 B）を定数キャッシュ（`__constant__`）へ配置し、`v2.1 SWAR` と完全同一条件の `gfx1201` A/B 実測で **`0.985×〜1.038×`**（3/4-bit `indep5` で `8.02〜9.39 Gc/s`）の速度を維持する。
 
-### 設計目標
-1. **状態遷移ゼロの超軽量オンライン Encode**: Trellis・Viterbi DP・バックトラックを一切持たない。既定の **`indep5`**（完全独立 `g = 0`、**`32 ev/pair`**）は共有ビットすらゼロで Wave32 に 1:1 適合し、`gfx1201` 実測で全レート **VGPR `27`・LDS `2.02〜4.25 KiB`・Spill `0 B`・`16 waves/SIMD`**、スループット **`9.5〜10.5 Gcoords/s`**（3/4-bit、`37.2〜41.1 M vec(d=256)/s`）を達成する。高精度オプション **`ov424`**（`srd.md` 同型 1 段 2-half、**`64 ev/pair`**）も **`45 VGPR`・`0 B Spill`** で動作する。
-2. **単一 FP16 スケールのまま旧 Trellis・`rotg4` を全レートで凌駕**: グループスケールを持たない単一 FP16 スケール構成（`d=256` で **`3.188 / 4.188 / 5.188 bpc`**、4-bit は `rotg4` の `4.250 bpc` よりさらに小さい）のまま、既定 **`indep5`** で HayateQuant 比 **`-24.1%〜-26.5%`**・`rotg4` 比 **`-11.3%`**（4-bit）/ **`-18.7%`**（5-bit）、高精度 **`ov424`** で HayateQuant 比 **`-28.9%〜-31.8%`**・`rotg4` 比 **`-17.0%`**（4-bit）/ **`-24.5%`**（5-bit）を達成する。
-3. **対称 WMMA 完結配置による `v_wmma_i32_16x16x16_iu8` 直結**: `sub=0` / `sub=1` が各 16 要素ブロックを完全独立に保持し、追加 2 bit/トークンは 16 トークン分を 1 個の `uint32_t`（`seed_hi2[D32][2]`、`64 B/page`）にパックしてブロードキャスト読込みする。`k_tile` の LDS ステージング（`8.4 KiB`）を完全撤廃し、**VGPR `31〜39`・LDS `64 B〜1 KiB`・Spill `0 B`** で `iu8` WMMA へ直結する（旧 4 段 Trellis 比でも全レートで低 VALU・低 VGPR）。
-4. **3 / 4 / 5 bit 統一・非対称 K/V 配分対応**: K と V で独立にレートを指定可能（例: `srd_rd2:k4v4`, `k4v3`, `k5v3`, `k5v4`, `k3v3`、末尾 `:s16` / `:s0` で `Sink-16` 制御）。
+### 最良コスパ 3 ティア構成（主力採用：`k4v4` / `k4v3` / `k3v3`）
+
+| 構成 (`--kv-cache-dtype`) | 推奨 seed モード | 実効 bpc (`d=256`) | Qwen3.8-27B 128Ki VRAM* | 特徴・位置づけ（非均一 Attention E2E 実測） |
+|---|---|---:|---:|---|
+| **`srd_rd2:k4v3`** *(最良コスパ主力)* | **`indep5`** (`32 ev`) | **`3.688`** | **`1.844 GiB`** (`rotg4` 比 **`-13.2%`**) | **既定推奨**。旧 v2.1 `k4v4` 比で Logit **`+4.94 dB`**・Softmax KL **`-68.9%`**・出力 SQNR **`+1.70 dB`** 上回り、$P V$ は `45.4 TFLOPS`（`1.86×`）かつ LDS 最小（K `512 B` / V `640 B`）。 |
+| **`srd_rd2:k4v4`** *(高忠実度)* | **`indep5`**（極限精度時 `ov424`） | **`4.188`** | **`2.094 GiB`** (`rotg4` 比 `-1.5%`) | 出力精度最優先。旧 v2.1 `k4v4` 比で Logit **`+4.94〜+5.35 dB`**・Softmax KL **`-68.9%〜-70.4%`**・出力 SQNR **`+4.80 dB`**（`34.93 dB`）。 |
+| **`srd_rd2:k3v3`** *(最大省 VRAM)* | **`ov424`** (`64 ev`, 高速時 `indep5`) | **`3.188`** | **`1.594 GiB`** (`rotg4` 比 **`-25.0%`**) | 超長文脈・最大圧縮向け。`ov424` 採用により旧 v2.1 `k3v3` 比で Softmax KL **`-70.7%`**・出力 SQNR **`+5.82 dB`**（`29.19 dB`）まで引き上げ、旧 `k4v4` に肉薄。 |
+
+*\* `16 Full-Attn 層 × 4 KV heads × d=256`、`Sink-16` 共有スロット枠（最大 64 MiB）は別途確保。5-bit（`k5v4`/`k5v3`/`k5v5`）も同一レイアウト互換の拡張レートとして §2.3・§3 で定義する。*
 
 ---
 
-## 2. 数学モデルとコードブック仕様
+## 2. 数学モデルと非対称 K/V `Direct8D` コードブック仕様
 
-### 2.1 ブロック構成と復元式（非 Trellis・16 要素独立 10-bit seed ブロック）
+### 2.1 ブロック構成と非対称 K/V 復元式（16 要素独立・10-bit seed）
 
-ヘッド次元 $d \in \{128, 256\}$（32 の倍数）を、WMMA 1 タイル（$K = 32$）に対応する 32 要素スライスへ分割し、各スライスを **`gfx1201` Wave32 WMMA のサブハーフ担当（`sub = lane >> 4`）に厳密一致する 2 個の独立 16 要素ブロック** で構成する。
+ヘッド次元 $d \in \{128, 256\}$（32 の倍数）を WMMA 1 タイル（$K = 32$）対応の 32 要素スライスへ分割し、`gfx1201` Wave32 WMMA のサブハーフ担当（`sub = lane >> 4`）に厳密一致する **2 個の独立 16 要素ブロック** で構成する。
 
-- **`blk 0`（`sub = 0`、`lanes 0..15` 担当）**: 前半 `half A` = 座標 `0..7`（4 ペア）、後半 `half B` = 座標 `16..23`（4 ペア）、独立 **10-bit** seed $U_0$
-- **`blk 1`（`sub = 1`、`lanes 16..31` 担当）**: 前半 `half A` = 座標 `8..15`（4 ペア）、後半 `half B` = 座標 `24..31`（4 ペア）、独立 **10-bit** seed $U_1$
+- **`blk 0`（`sub = 0`、`lanes 0..15` 担当）**：`half A` = 座標 `0..7`（4 ペア）、`half B` = 座標 `16..23`（4 ペア）、独立 10-bit seed $U_0$
+- **`blk 1`（`sub = 1`、`lanes 16..31` 担当）**：`half A` = 座標 `8..15`（4 ペア）、`half B` = 座標 `24..31`（4 ペア）、独立 10-bit seed $U_1$
 
-回転後ベクトル $y = \mathrm{RHT}_d(x)$ に対し、各 16 要素ブロック $b$・ハーフ $h \in \{0, 1\}$（$0=\text{A}, 1=\text{B}$）・ハーフ内ペア $p \in \{0, 1, 2, 3\}$ の復元値は次式で定義する。
+前処理後（§4.1：平均引き・$\sqrt{\sigma}$ 白色化・RHT）のベクトル $y$ に対し、各 16 要素ブロック $b$・ハーフ $h \in \{0, 1\}$・ハーフ内ペア $p \in \{0, 1, 2, 3\}$ の復元値を役割別に定義する。
 
-$$
-\hat{y}_{b, h, 2p:2p+2} = s_{\mathrm{vec}} \cdot \Bigl( T_p[c_{b, h, p}] + \bigl(d(s_{b, h}, h, p) - d_{\mathrm{bias}}\bigr) \Bigr)
-$$
+- **Key 側（`iu8` WMMA 直結、整数ドメイン）**：
+  $$\hat{y}^{(K)}_{b,h,2p:2p+2} = s_{\mathrm{vec}}^{(K)} \cdot \Bigl(T_p^{(K)}[c_{b,h,p}] + T_d^{(K)}[s_{b,h}, p]\Bigr)$$
+- **Value 側（`f16` WMMA 直結、FP16 `half2` ドメイン）**：
+  $$\hat{y}^{(V)}_{b,h,2p:2p+2} = s_{\mathrm{vec}}^{(V)} \cdot \mathrm{fp16}\!\Bigl(T_p^{(V)}[c_{b,h,p}] + T_d^{(V)}[s_{b,h}, p]\Bigr)$$
 
 ここで：
 - $s_{\mathrm{vec}} > 0$：ベクトル全体（$d$ 要素）で共有する **単一 FP16 スケール**。
-- $c_{b, h, p} \in \{0, \dots, K_p - 1\}$：ペアごとの private 2D コードブックインデックス（$r_p \in \{5, 7, 9\}$ bit）。
-- $T_p[c] \in [-T_{\max}, +T_{\max}]^2 \cap \mathbb{Z}^2$：符号付き INT8 2D コードブック。
-- $s_{b, h}$：10-bit ブロック seed $U_b$ からビット連結のみで得るハーフ seed（`indep5`: 5 bit、`ov424`: 6 bit）。
-- $d(s_{b, h}, h, p) \in \{0, \dots, 2^{d_{\mathrm{bits}}} - 1\}^2$：無符号 SWAR ディザ。
+- $c_{b,h,p} \in \{0, \dots, K_p - 1\}$：ペアごとの private 2D `Quad4x` コードブックインデックス（3-bit: 5b / 4-bit: 7b / 5-bit: 9b）。
+- $s_{b,h}$：10-bit ブロック seed $U_b$ からビット連結のみで得るハーフ seed（`indep5`: 5 bit `[0..31]`、`ov424`: 6 bit `[0..63]`）。
+- $T_d[s, 0..3]$：ハーフ seed $s$ が直接参照する **4 ペア（8 要素）一括の学習済み 8D 残差ベクトル**（`half A` / `half B` 共有で LDS 半減）。
 
-### 2.2 無桁上がり（Zero-Carry）SWAR 復元条件
+### 2.2 K 側無桁上がり（Zero-Carry）SWAR バイアス契約（網羅検証済み）
 
-メモリおよび LDS 上にはバイアス $\mathrm{pack\_bias} = 128 - d_{\mathrm{bias}}$ を加算した無符号バイト列 $T_p^{\mathrm{biased}}[c] = T_p[c] + \mathrm{pack\_bias}$ を `uint16_t`（`uint8x2`）として保持する。2 ペア（4 要素）を `uint32_t` に連結し、32-bit 整数加算 1 命令で 4 要素同時に復元する。
+Key 側では `v_wmma_i32_16x16x16_iu8(signed_A=true, signed_B=false)` へ XOR なしで直結するため、符号付き整数和 $q = T_p + T_d \in [-126, +126]$ を無符号バイト和 $u = q + 128 \in [2, 254]$ へ写像する。
 
-$$
-u_{8\times 4} = \bigl(T_p^{\mathrm{biased}}[c_0] \mid (T_p^{\mathrm{biased}}[c_1] \ll 16)\bigr) + d_{u32} \quad \in [2, 255]^4
-$$
-
-桁上がりゼロを保証する十分条件は次式であり、各バイトの和が最大 $255 < 256$ に収まるため隣接バイトへの桁上がりは数学的に発生しない：
+各テーブルの最大絶対値を $t_{\max} = \max|T_p^{(K)}|$、$td_{\max} = \max|T_d^{(K)}|$ とし、次を厳守する：
 
 $$
-d_{\mathrm{bias}} = 2^{d_{\mathrm{bits}}-1} - 1, \quad
-\mathrm{pack\_bias} = 128 - d_{\mathrm{bias}}, \quad
-T_{\max} = 126 - d_{\mathrm{bias}}
+b_d = td_{\max}, \qquad b_p = 128 - td_{\max}, \qquad t_{\max} + td_{\max} \le 126
 $$
 
-- `u8x4` は $q_{\mathrm{i8}} + 128$ に厳密一致するため、**`v_wmma_i32_16x16x16_iu8(signed_A=true, signed_B=false)` の B オペランドへ XOR なしで直結可能**。
-- 符号付き `int8x4` が必要な場合のみ `u8x4 ^ 0x80808080u`（4 要素あたり 1 命令）を適用する。
+- メモリ／LDS 格納値：
+  - `s_tp[c]`（`uint16_t` = `uint8x2`）：$T_p^{(K)}[c] + b_p \in [128 - td_{\max} - t_{\max},\ 128 - td_{\max} + t_{\max}] \subseteq [2, 254 - 2\,td_{\max}]$
+  - `s_td[s]`（`uint2` = `uint8x8`）：$T_d^{(K)}[s] + b_d \in [0,\ 2\,td_{\max}]$
+- 復元（2 ペア = 4 要素を 32-bit 整数加算 1 命令）：
+  $$u_{8\times 4} = \bigl(\texttt{s\_tp}[c_0] \mid (\texttt{s\_tp}[c_1] \ll 16)\bigr) + \texttt{s\_td}[s].\texttt{x} \quad \in [2, 254]^4 < 256$$
+- **網羅検証結果**：3/4/5-bit × `indep5`/`ov424` 全 6 構成の実学習テーブル上で全 $K_p \times S \times 4$ 組み合わせの `uint32` パック加算と `int32` スカラー加算を比較し、**全構成で桁上がりゼロ・`exhaustive_diff = 0`** を確認済み（3-bit `u8 ∈ [41, 215]`、4-bit `[21, 235]`、5-bit `[2, 254]`）。
 
-### 2.3 レート別パラメータ一覧（3 / 4 / 5 bit 確定値）
+### 2.3 レート別・役割別 確定パラメータ一覧
 
-検証集合 `seed = 2207` で選定し、独立本評価集合 `seed = 202612045 + 202612046`（65,536 座標、`sum64`）で検証済みの標準パラメータ：
+訓練 `seed = 1103`・検証 `seed = 2207` で選定し、独立評価 `seed = 202612045 + 202612046` で確定した標準パラメータ：
 
-| パラメータ | **3-bit** (`k3`/`v3`) | **4-bit** (`k4`/`v4`) | **5-bit** (`k5`/`v5`) |
+| パラメータ | **3-bit (`k3`/`v3`)** | **4-bit (`k4`/`v4`)** | *(互換拡張)* **5-bit (`k5`/`v5`)** |
 |---|---:|---:|---:|
-| ペアあたり private bit $r_p$ ($K_p = 2^{r_p}$) | `5 bit` ($K_p = 32$) | `7 bit` ($K_p = 128$) | `9 bit` ($K_p = 512$) |
-| `Quad4x` 基底点数 ($K_{\mathrm{base}} = K_p / 4$) | **`8 点`**（3b + 符号 2b） | **`32 点`**（5b + 符号 2b） | **`128 点`**（7b + 符号 2b） |
-| ブロック seed bit（`N=16` × 2 / 32w） | `10 bit × 2` (`0.625 bpc`) | `10 bit × 2` (`0.625 bpc`) | `10 bit × 2` (`0.625 bpc`) |
-| ディザ幅 $d_{\mathrm{bits}}$ / SWAR マスク | **`6 bit`** (`0x3F3F3F3F`) | **`5 bit`** (`0x1F1F1F1F`) | **`5 bit`** (`0x1F1F1F1F`) |
-| $d_{\mathrm{bias}}$ / $\mathrm{pack\_bias}$ / $T_{\max}$ | `31` / `97` / `95` | `15` / `113` / `111` | `15` / `113` / `111` |
-| 基準スケール係数 $c_{\mathrm{base}}$（単位 RMS 時） | `0.032` | `0.042` | `0.032` |
-| 最大表現レンジ（$127 \cdot c_{\mathrm{base}}$） | **`±4.06 σ`** | **`±5.33 σ`** | **`±4.06 σ`** |
-| 基底コードブック伸縮係数 $\alpha$ | **`0.88`** | **`0.90`** | **`0.86`** |
-| Decode 展開テーブル `s_tp[K_p]` (`uint16`) | **`64 B`** (`0.06 KiB`) | **`256 B`** (`0.25 KiB`) | **`1,024 B`** (`1.00 KiB`) |
-| 推奨 Encode LUT (`Quad4x` 均一) | `32×32 i8x2` (**`2.02 KiB`**) | `48×48 u8` (**`2.31 KiB`**) / `32×32 i8x2` (**`2.06 KiB`**) | `64×64 u8` (**`4.25 KiB`**) |
+| ペア private bit $r_p$ ($K_p = 2^{r_p}$) / `Quad4x` 基底 $K_{\mathrm{base}}$ | `5 b` ($32$ / `8 点`) | `7 b` ($128$ / `32 点`) | `9 b` ($512$ / `128 点`) |
+| ブロック seed bit（16 要素独立 × 2 / 32w） | `10 b × 2` (`0.625 bpc`) | `10 b × 2` (`0.625 bpc`) | `10 b × 2` (`0.625 bpc`) |
+| **K 側 (`Direct8D-INT8`)** `c_base` / `alpha` (`indep5` / `ov424`) / `sd` | `0.036` / `0.88`/`0.84` / `0.45` | `0.032` / `0.86`/`0.86` / `0.34` | `0.028` / `0.86`/`0.86` / `0.28` |
+| **K 側** 実測 $(t_{\max}, td_{\max})$ / バイアス $(b_p, b_d)$ | `(56/54, 31)` / `(97, 31)` | `(84/82, 23)` / `(105, 23)` | `(107, 19)` / `(109, 19)` |
+| **K 側** 実最大表現整数 `max_rec_int`（§4.2 分母、`indep5`/`ov424`） | **`87` / `85`** | **`107` / `105`** | **`126` / `126`** |
+| **K 側** Decode LDS（`s_tp + s_td`、`indep5` / `ov424`） | **`320 B` / `576 B`** | **`512 B` / `768 B`** | `1,280 B` / `1,536 B` |
+| **V 側 (`Direct8D-FP16`)** `alpha` (`indep5` / `ov424`) / `sd` | `0.88`/`0.84` / `0.45` | `0.86`/`0.86` / `0.28`/`0.34` | `0.86`/`0.86` / `0.28` |
+| **V 側** 実最大表現半径 `max_rec`（§4.2 分母、`indep5`/`ov424`） | **`3.35` / `3.30`** | **`3.50` / `3.59`** | **`4.13` / `3.96`** |
+| **V 側** Decode LDS（`s_tp_h2 + s_td_h8`、`indep5` / `ov424`） | **`640 B` / `1,152 B`** | **`1,024 B` / `1,536 B`** | `2,560 B` / `3,072 B` |
+| 推奨 Encode LUT（`Quad4x` 均一、`s_j1 + s_tb` LDS） | `G=32` (**`1,088 B`**) | `G=48` (**`2,560 B`**) | `G=64` (`5,120 B`) |
 
-> [!NOTE]
-> 4-bit で **`d_u5`（5-bit ディザ, `0x1F1F1F1F`, `c_base = 0.042`）** を採用することで、最大表現レンジが **`±5.33σ`** に広がり、RHT-256 後の残存外れ値に対するクリップ耐性と高 MSE 効率を両立する。10-bit seed による探索力向上に合わせて 3-bit / 5-bit の伸縮係数 $\alpha$ を `0.88` / `0.86` に最適化した。
+### 2.4 `Quad4x` 基底コードブック＋分散維持型・反相関 8D 残差 EM（`varlock_em`）
 
-### 2.4 `Quad4x` コードブック生成・格納規約
+1. **初期化**：訓練専用 `seed = 1103` で第 1 象限折り畳み 2D ガウス k-means++（80 反復・FP64 重心更新）により初期 `Quad4x` コードブック $C_{\mathrm{q4}} \in \mathbb{R}^{K_p \times 2}$ を生成し、8D 単位球面上の対蹠最遠点サンプリング（$\{v, -v\}$ 対、$S/2$ 対）で初期残差表 $T_d^{(0)}$ を生成する。
+2. **分散維持型交互 EM（`varlock_em`, 18 反復, 65,536 個の 8D 標準正規標本）**：
+   - **E ステップ**：各 8D 標本 $x$ に対し全 $S \in \{32, 64\}$ 候補の厳密最良ペア割り当て $(s^*, c^*_{0..3})$ を算出。
+   - **M ステップ（`Td` 更新＋分散ロック）**：対蹠対 $(s,\ s + S/2)$ を統合平均してゼロ平均・対蹠対称を厳密に保った後、**全体の RMS をターゲット `sd` へ毎回再正規化**する（単純 EM で発生する原点過集中・分散収縮を完全防止）。
+   - **M ステップ（`Tp` 更新）**：残差 $x - T_d[s^*]$ を第 1 象限へ折り畳んで `Quad4x` 基底 $K_{\mathrm{base}}$ 点を更新し、4 象限へ再展開。
+   - **量子化投影**：K 側は `clip(rint(· / c_base), -t_max, t_max)` / `[-td_max, td_max]` の INT8 へ、V 側は `float16`（`half2`）へ丸めて確定する。
+3. **インデックス符号化規約（$r_p$ bit）**：下位 $(r_p - 2)$ bit = 基底 `j ∈ [0, K_base - 1]`、bit $(r_p - 2)$ = `sgn0`、bit $(r_p - 1)$ = `sgn1`（v2.1 と完全同一）。
 
-1. **決定論的訓練**: 訓練専用 `seed = 1103 + 400 + K_p` から標準正規標本 $x \sim \mathcal{N}(0, I_2)$ を 300 万点生成し、第 1 象限折り畳み $|x| = (|x_0|, |x_1|)$ に対して k-means++ 初期化＋150 反復の決定論的 Lloyd-Max（`np.bincount` FP64 重心更新）で基底コードブック $C_{\mathrm{base}} \in \mathbb{R}_{\ge 0}^{K_{\mathrm{base}} \times 2}$ を学習する。
-2. **INT8 量子化**:
-   $$T_{\mathrm{base}}[j] = \mathrm{clip}\bigl(\mathrm{rint}(\alpha \cdot C_{\mathrm{base}}[j] / c_{\mathrm{base}}),\ 0,\ T_{\max}\bigr) \in [0, T_{\max}]^2$$
-3. **インデックス符号化規約（$r_p$ bit）**:
-   - 下位 $(r_p - 2)$ bit：`j ∈ [0, K_base - 1]`（基底インデックス）
-   - bit $(r_p - 2)$：`sgn0`（`1` なら第 0 座標を負反転）
-   - bit $(r_p - 1)$：`sgn1`（`1` なら第 1 座標を負反転）
-4. **Decode 展開テーブル**: 起動時に永続定数バッファへ $K_p$ エントリを展開して `tp_biased_u16[c]`（2 バイト/エントリ）を作成し、カーネル実行時は LDS へ 1 回ロードする。
+### 2.5 `Direct8D` 残差ロード規約（`__umul24` 全廃・10-bit seed 復元）
 
-### 2.5 フルレート 24-bit SWAR ディザ生成規約（シフトゼロ・全 4 バイト一様）
+10-bit ブロック seed（`snA: 4b`, `snB: 4b`, `hi2: 2b`）からのハーフ seed `(sA, sB)` 復元は v2.1 と完全同一（ビット連結のみ、状態遷移なし）：
+- **`indep5`（既定）**：`sA = snA | ((hi2 & 1u) << 4u)`、`sB = snB | ((hi2 >> 1u) << 4u)`（各 5 bit `[0..31]`）
+- **`ov424`（高精度）**：`sA = snA | ((snB & 3u) << 4u)`、`sB = snB | (hi2 << 4u)`（各 6 bit `[0..63]`）
 
-5〜6 bit のハーフ seed を RDNA4 1-cycle full-rate の 24-bit 整数演算（`v_mad_u32_u24` + `v_mul_u32_u24`）のみで 24-bit 空間へ拡散してから SWAR 乗算する。
+復号時の残差取得は `__umul24` を一切使わず LDS から 1 命令で取得する：
 
 ```cpp
-static constexpr uint32_t C_SPREAD = 0x03B1D5u;  // 63 * C_SPREAD + C_OFF_1 = 0xE882BB < 2^24
-static constexpr uint32_t C_OFF_0  = 0x010203u;
-static constexpr uint32_t C_OFF_1  = 0x080705u;
-static constexpr uint32_t M24_0    = 0x9E3779u;
-static constexpr uint32_t M24_1    = 0x85EBCDu;
+// Key 側 (iu8 WMMA): 8 要素分のバイアス済み残差を 1 発の ds_load_b64 で取得
+uint2 tdA = s_td_u2[sA];                          // tdA.x = pairs 0,1; tdA.y = pairs 2,3
+uint32_t u0 = tpA0 + tdA.x;                       // [2..254]^4, carry = 0 -> iu8 WMMA (signed_B=false)
 
-// half_id in {0 (half A), 1 (half B)}, half_seed in [0, 63]
-// d_mask = 0x3F3F3F3Fu (3-bit, d_u6) or 0x1F1F1F1Fu (4-bit/5-bit, d_u5)
-uint32_t s_in = __umul24(half_seed, C_SPREAD) + (half_id ? C_OFF_1 : C_OFF_0); // v_mad_u32_u24 (1 inst / 8w)
-uint32_t d0   = __umul24(s_in, M24_0) & d_mask;                                // pairs 0, 1 (4 coords)
-uint32_t d1   = __umul24(s_in, M24_1) & d_mask;                                // pairs 2, 3 (4 coords)
+// Value 側 (f16 WMMA): 8 要素分の half2×4 残差を 1 発の ds_load_b128 で取得
+Half8 tdA = s_td_h8[sA];                          // 4 x __half2 = 16 B
+b0_h2[0] = __hadd2(s_tp_h2[pA[0]], tdA.v0);       // v_pk_add_f16 (1 inst / 2w) -> f16 WMMA 直結
 ```
-
-- `s_in < 2^24` が `indep5`（`≤ 31`）・`ov424`（`≤ 63`）の双方で厳密に保証され、`__umul24` の切り捨てなしで全 4 バイトが一様分散する（`d_u5` 5-bit seed で全 8 座標の標準偏差 `8.94〜9.30`、理論一様分布 `9.23`）。
-- 10-bit ブロック seed（`snA: 4b`、`snB: 4b`、`hi2: 2b`）からのハーフ seed `(s_A, s_B)` 復元（状態遷移なし・`U10` 全体合成不要）：
-  - **`indep5`（既定・完全独立）**:
-    - `s_A = snA | ((hi2 & 1u) << 4u)`（5 bit）
-    - `s_B = snB | ((hi2 >> 1u) << 4u)`（5 bit）
-  - **`ov424`（高精度・1 段 2-half）**: `snA = a(4b)`、`snB = g(2b) | b_lo(2b)`、`hi2 = b_hi(2b)`
-    - `s_A = snA | ((snB & 3u) << 4u)`（`a:4b | g:2b` = 6 bit）
-    - `s_B = snB | (hi2 << 4u)`（`g:2b | b:4b` = 6 bit、`snB` のシフトゼロ）
 
 ---
 
-## 3. 物理バイナリレイアウトと Paged KV 格納仕様
+## 3. 物理バイナリレイアウトと Paged KV 格納仕様（v2.1 完全互換）
+
+v2.1 と物理レイアウト・アライメント・bpc を **100% 維持** する。KV キャッシュページへの追加メタデータはゼロである。
 
 ### 3.1 対称 WMMA 完結ペイロード配置（`sub = 0` / `sub = 1` 完全分離 + `seed_hi2`）
 
-各 32 要素スライスは、`sub = 0`（`blk 0`: 座標 `0..7`, `16..23`）と `sub = 1`（`blk 1`: 座標 `8..15`, `24..31`）の **2 個の完全独立な 16 要素ブロック** として格納する。10-bit seed の下位 8 bit（`snA: 4b`, `snB: 4b`）は基底ペイロード内へ、上位 2 bit（`hi2`）は **16 トークン（1 ページ）まとめて 1 個の `uint32_t`（`seed_hi2`）** へパックする。
-
-#### A. 4-bit（基底 `16 B/32w` + `seed_hi2` `0.5 B/32w` = 厳密 `4.125 payload bpc`）
-各レーンは `global_load_b64`（8 B）で基底ペイロードを 1 発読込みし、16 レーン共通の `seed_hi2`（`uint32_t`, 4 B）から自分の 2 bit を `(hi2_word >> (lo * 2)) & 3u`（1 命令）で抽出する。
-
-| サブハーフ内フィールド | ビット配置（LSB → MSB） | 担当範囲（`sub=0` / `sub=1`） | WMMA ステップ |
-|---|---|---|---|
-| `wA` (`v.x`, 4 B/tok) | `p0(7b) \| p1(7b) \| p2(7b) \| p3(7b) \| snA(4b)` | `k=0..7` / `k=8..15` | step 0 (`b0`) |
-| `wB` (`v.y`, 4 B/tok) | `p4(7b) \| p5(7b) \| p6(7b) \| p7(7b) \| snB(4b)` | `k=16..23` / `k=24..31` | step 1 (`b1`) |
-| `seed_hi2` (4 B / 16 tok) | `tok0_hi2(2b) \| tok1_hi2(2b) \| ... \| tok15_hi2(2b)` | 16 トークン共有（1 ワード） | step 0 & 1 |
-
-#### B. 5-bit（基底 `16 B` + MSB `4 B` + `seed_hi2` `0.5 B` = 厳密 `5.125 payload bpc`）
-基底 `wA, wB`（`uint2`）と `seed_hi2` は 4-bit と完全同一とし、別プレーン `msb16`（`uint16_t`, 2 B/tok/sub）に 8 ペアの上位 2 bit をパックする：
-
-| フィールド | ビット配置（LSB → MSB） | 役割 |
-|---|---|---|
-| `wA, wB` (`uint2`) | 4-bit と完全同一（下位 7 bit × 8 + `snA, snB`） | 基底プレーン（`global_load_b64`） |
-| `msb16` (`uint16_t`) | `m_halfA(8b) \| m_halfB(8b)`（各ペア 2 MSB bit × 4） | 拡張プレーン（`global_load_u16`） |
-| `seed_hi2` (`uint32_t`) | 4-bit と完全同一（16 トークン × 2 bit） | 上位 2-bit seed プレーン（16 レーン共有読込み） |
-
-#### C. 3-bit（基底 `12 B` + `seed_hi2` `0.5 B` = 厳密 `3.125 payload bpc`）
-各ハーフを 24 bit（`segA = p0..p3(20b) | snA(4b)`、`segB = p4..p7(20b) | snB(4b)`）とし、2 ハーフ計 48 bit を `lo32`（4 B）+ `hi16`（2 B）に格納し、`seed_hi2` を組み合わせる：
-
-| フィールド | ビット配置（LSB → MSB） | ロード命令 |
-|---|---|---|
-| `lo32` (`uint32_t`) | `segA[0..23]` (24b) \| `segB[0..7]` (8b) | `global_load_b32` |
-| `hi16` (`uint16_t`) | `segB[8..23]` (16b) | `global_load_u16` |
-| `seed_hi2` (`uint32_t`) | 16 トークン × 2 bit（16 レーン共有読込み） | ブロードキャスト `load_b32` |
-
-*(注：極限省容量が必要な場合は `seed_hi2` プレーンを省略して下位 8 bit のみを使う互換 8-bit seed モード `ov323` / `indep4`（`3.063 / 4.063 / 5.063 bpc`）へ同一基底レイアウトのままフォールバック可能。)*
+| レート | サブハーフ内フィールド（16 要素 / tok / sub） | ロード命令 | ペイロード bpc |
+|---|---|---|---:|
+| **3-bit** | `lo32` = `segA[0..23] \| segB[0..7]`、`hi16` = `segB[8..23]`（各 `seg = p0..p3(20b) \| sn(4b)`）＋ `seed_hi2` (2b/tok) | `load_b32` + `load_u16` + 共有 `load_b32` | **`3.125`** |
+| **4-bit** | `wA` = `p0..p3(28b) \| snA(4b)`、`wB` = `p4..p7(28b) \| snB(4b)`（`uint2`）＋ `seed_hi2` (2b/tok) | `load_b64` + 共有 `load_b32` | **`4.125`** |
+| *(拡張)* **5-bit** | 4-bit 基底 `uint2` ＋ `msb16`（各ペア上位 2b × 8）＋ `seed_hi2` (2b/tok) | `load_b64` + `load_u16` + 共有 `load_b32` | `5.125` |
 
 ### 3.2 Paged KV キャッシュ SoA タイル配置（`page_tokens = 16`）
-
-WMMA タイル幅（16 トークン）と `shelf` 既存ページ単位（`page_tokens = 16`）を 1:1 対応させ、1 ページ（1 KV head 分）を **サブハーフ別・トークン軸連続の SoA タイル** で格納する：
 
 ```text
 Page layout (per layer, physical_page, kv_head; T = page_tokens = 16, D32 = head_dim / 32, SUB = 2):
@@ -171,168 +145,199 @@ Page layout (per layer, physical_page, kv_head; T = page_tokens = 16, D32 = head
            s_vec_f16 : uint16_t[16]           =        32 B   (16 トークン分の FP16 スケール)
 ```
 
-- **全フィールドが 32 B / 64 B / 128 B 整列**となり、パディング・断片化が完全にゼロ。
-- `seed_hi2` 書き込み規約：ページ割当時に 0 クリアし、1 トークン単位の `kv_append`（Decode）は対象 2-bit マスク更新（`(old & ~(3u << (2*tok))) | (hi2 << (2*tok))`）、複数トークン同時書込み（Prefill）は Wave 内集約または `atomicOr` で更新する。
+- 全フィールド 32 B / 64 B / 128 B 整列、パディングゼロ。`seed_hi2` の書込み規約（ページ確保時 0 クリア、Decode 1-tok マスク更新、Prefill Wave 集約/`atomicOr`）は v2.1 と同一。
 
 ### 3.3 容量・実効 bpc 比較表（`d = 256` および `d = 128`）
 
 | 構成 (`--kv-cache-dtype`) | K / V (B/vec, `d=256`) | 合計 B/tok/head (`d=256`) | 実効 bpc (`d=256`) | 実効 bpc (`d=128`) | Qwen3.8-27B 128Ki VRAM (16L×4H)* |
 |---|---:|---:|---:|---:|---:|
-| `srd_rd2:k3v3` | `102` / `102` | `204 B` | **`3.188`** | `3.250` | **`1.594 GiB`**（`rotg4` 比 `-25.0%`） |
-| `srd_rd2:k4v3` | `134` / `102` | `236 B` | **`3.688`** | `3.750` | **`1.844 GiB`**（`rotg4` 比 `-13.2%`） |
-| **`srd_rd2:k4v4`** *(標準)* | **`134` / `134`** | **`268 B`** | **`4.188`** | **`4.250`** | **`2.094 GiB`**（`rotg4` 比 **`-1.5%`**） |
-| `srd_rd2:k5v3` | `166` / `102` | `268 B` | **`4.188`** | `4.250` | **`2.094 GiB`**（`rotg4` 未満） |
-| `srd_rd2:k5v4` | `166` / `134` | `300 B` | **`4.688`** | `4.750` | **`2.344 GiB`**（`rotg4:k5v4` 比 `-1.3%`） |
-| `srd_rd2:k5v5` | `166` / `166` | `332 B` | **`5.188`** | `5.250` | **`2.594 GiB`** |
+| **`srd_rd2:k3v3`** *(省 VRAM 最大)* | `102` / `102` | `204 B` | **`3.188`** | `3.250` | **`1.594 GiB`**（`rotg4` 比 **`-25.0%`**） |
+| **`srd_rd2:k4v3`** *(最良コスパ主力)* | **`134` / `102`** | **`236 B`** | **`3.688`** | **`3.750`** | **`1.844 GiB`**（`rotg4` 比 **`-13.2%`**） |
+| **`srd_rd2:k4v4`** *(高忠実度)* | `134` / `134` | `268 B` | **`4.188`** | `4.250` | **`2.094 GiB`**（`rotg4` 比 `-1.5%`） |
+| *(拡張)* `srd_rd2:k5v3` / `k5v4` | `166` / `102`・`134` | `268` / `300 B` | `4.188` / `4.688` | `4.250` / `4.750` | `2.094` / `2.344 GiB` |
 | *(比較)* `rotg4:k4v4` | `136` / `136` | `272 B` | `4.250` | `4.500` | `2.125 GiB` |
-| *(比較)* `rotg4:k5v4` | `168` / `136` | `304 B` | `4.750` | — | `2.375 GiB` |
 
-*\* `Sink-16` 共有スロット枠（最大 64 MiB）は `rotg4` と同一仕様で別途確保。*
+*\* `Sink-16` 共有スロット枠（最大 64 MiB）は別途確保。前処理統計（$\mu_K, d_K, \mu_V, d_V$）は全層合計 `~128 KiB`（無視可能）。*
 
 ---
 
 ## 4. 前処理・スケーリング・外れ値保護仕様
 
-### 4.1 RHT-256 / RHT-128 直交前処理（必須）
+### 4.1 平均引き ($\mu$) ＋ $\sqrt{\sigma}$ 白色化 ＋ RHT-256/128 直交前処理
 
-- 入力ベクトル $x \in \mathbb{R}^d$ に対し、決定論的ランダム符号 $D_\sigma \in \{\pm 1\}^d$（K/Q 用 `salt = 11`、V/O 用 `salt = 29`）と正規化 Sylvester Walsh-Hadamard 変換 $H_d / \sqrt{d}$ を適用する：$y = H_d D_\sigma x / \sqrt{d}$。
-- **ビットマスク符号最適化**: 256-bit（32 B）の符号マスクを定数メモリ／SGPR に保持し、IEEE754 符号ビットの XOR で適用することで **`0.79 phys WaveInst/w`・`0 B` LDS・30 VGPR** で完了する。
-- **回転空間での厳密 Attention**:
-  - **K 側**: キャッシュ上の $K_{\mathrm{rot}}$ は逆回転せず、クエリ $q$ 側のみ入口で 1 回 $q_{\mathrm{rot}} = \mathrm{RHT}(q)$ を適用する。
-  - **V 側**: キャッシュ上の $V_{\mathrm{rot}}$ は逆回転せず、集約結果 $O_{\mathrm{rot}} = \sum_i a_i V_{\mathrm{rot}, i}$ の出口で 1 回だけ逆 RHT を掛ける（オプションとして固定 $W_V, W_O$ へ事前吸収すれば V 側 RHT は Encode/Decode とも `0` 命令）。
+実 LLM の Key / Value が持つ「チャネルごとの DC 平均オフセット」と「チャネル間の分散偏り（非均一ガウシアン＋外れ値チャネル）」を除去するため、各 KV ヘッドごとにキャリブレーション集合から取得した統計量 $(\mu_K, \sigma_K, \sigma_Q)$（**RoPE 適用後の $K_{\mathrm{post\text{-}rope}}, Q_{\mathrm{post\text{-}rope}}$**）および $(\mu_V, \sigma_V)$ を用いて以下を適用する。
 
-### 4.2 単一 FP16 スケール算出と動的クリップ安全弁
+#### 白色化係数と死んだチャネル暴走防止ガード（`srd_hybrid` §2 同型）
 
-回転後ベクトル $y \in \mathbb{R}^d$ の $\mathrm{rms} = \sqrt{\frac{1}{d}\sum_{i=0}^{d-1} y_i^2}$ と $\mathrm{amax} = \max_i |y_i|$ から、初期スケールを次式で決定する：
+$$\sigma_{\mathrm{med}} = \max\bigl(\mathrm{median}(\sigma),\ 10^{-4}\bigr), \qquad \sigma_{\mathrm{floor}} = \max\bigl(0.05 \cdot \sigma_{\mathrm{med}},\ 10^{-4}\bigr), \qquad \tilde{\sigma}_j = \max(\sigma_j,\ \sigma_{\mathrm{floor}})$$
 
-$$
-s_{\mathrm{init}} = \mathrm{fp16}\!\left(\mathrm{clip}\!\left(\max\!\left(\mathrm{rms} \cdot c_{\mathrm{base}},\ \frac{\mathrm{amax}}{127.0}\right),\ 10^{-7},\ 65504.0\right)\right)
-$$
+- **Value 側（Cauchy-Schwarz 最適 $\sqrt{\sigma}$ 白色化）**：
+  $$d_{V,j} = \mathrm{fp16}\!\left(\mathrm{clip}\!\left(\sqrt{\frac{\tilde{\sigma}_{V,j}}{\sigma_{V,\mathrm{med}}}},\ 10^{-4},\ 65504.0\right)\right)$$
+- **Key 側（$Q$ 統計利用可能時は両側均衡 $\sqrt{\sigma_K/\sigma_Q}$、K のみの場合は $\sqrt{\sigma_K}$）**：
+  $$d_{K,j} = \mathrm{fp16}\!\left(\mathrm{clip}\!\left(\sqrt{\frac{\tilde{\sigma}_{K,j} / \sigma_{K,\mathrm{med}}}{\tilde{\sigma}_{Q,j} / \sigma_{Q,\mathrm{med}}}},\ 10^{-4},\ 65504.0\right)\right) \quad \Bigl(\text{または } \sqrt{\tilde{\sigma}_{K,j} / \sigma_{K,\mathrm{med}}}\Bigr)$$
 
-- **ゼロ入力規約**: $\mathrm{amax} = 0$ の場合、全インデックス・seed を `0`、`s_vec = fp16(0.0)` として厳密ゼロを復元する。
-- **役割別スケール後処理（オプション）**:
-  - **Key（NC / そのまま）**: 上式 $s_{\mathrm{init}}$ のまま、またはノルム保存補正 $s_{\mathrm{nc}} = \mathrm{fp16}(\|y\| / \|\hat{q}_{\mathrm{i8}}\|)$ を適用（符号化やり直し不要）。
-  - **Value（1 スカラー LS 再適合）**: 符号化後の復元整数 $\hat{q}_{\mathrm{i8}}$ に対し $s_{\mathrm{ls}} = \mathrm{fp16}(\langle y, \hat{q}_{\mathrm{i8}} \rangle / \|\hat{q}_{\mathrm{i8}}\|^2)$ で単一 FP16 スケールのみ再適合する（2 パス再符号化不要で 1 パス完結）。
+> [!IMPORTANT]
+> **なぜフル $1/\sigma$（$d_j = \sigma_j$）ではなく $\sqrt{\sigma}$ を使うのか**：
+> 回転空間で量子化して元空間へ掛け戻す際の総 MSE は $\bigl(\frac{1}{d}\sum \sigma_j^2/d_j^2\bigr)\bigl(\frac{1}{d}\sum d_j^2\bigr)$ に比例する。フル $1/\sigma$ は元空間で相殺し、さらにキャリブレーション時の低分散チャネルが未知トークンで発火すると誤差が `+84%〜+113%` 爆発する。$\sqrt{\sigma}$ は Cauchy-Schwarz により $\bigl(\frac{1}{d}\sum\sigma_j\bigr)^2 \le \frac{1}{d}\sum\sigma_j^2$ へ厳密最小化し、死チャネル発火に対しても完全に堅牢である。
 
-### 4.3 `Sink-16` 連携
+#### 符号回転との融合と推論時 $O(1)$ 厳密閉包
 
-シーケンス先頭 16 トークン（`pos < 16`）は RHT 済み FP16 のまま `k_sink_pool` / `v_sink_pool` に格納する（`shelf` 現行 `rotg4` の `Sink-16` 契約と 100% 互換）。
+決定論的ランダム符号 $s_{\sigma} \in \{\pm 1\}^d$（K/Q 用 `salt = 11`、V/O 用 `salt = 29`）と融合した実効 FP16 ベクトルを事前計算し、格納時の FP16 丸め後の実効値を Encode / Decode 双方で一致させる：
+
+- **Encode 側（トークン追加時・1 FMA + RHT）**：
+  - $k_{\mathrm{rot}} = \mathrm{RHT}_d\bigl((k - \mu_K) \odot u_K\bigr)$、ただし $u_{K,j} = \mathrm{fp16}(s_{\sigma,K,j} / d_{K,j})$
+  - $v_{\mathrm{rot}} = \mathrm{RHT}_d\bigl((v - \mu_V) \odot u_V\bigr)$、ただし $u_{V,j} = \mathrm{fp16}(s_{\sigma,V,j} / d_{V,j})$
+- **Attention 実行側（トークンループ内追加命令ゼロ・$O(1)$）**：
+  - **K 側（入口 1 回）**：クエリへ $q_{\mathrm{rot}} = \mathrm{RHT}_d\bigl(q \odot (s_{\sigma,K} \odot d_K)\bigr)$ を適用して回転空間のまま $q_{\mathrm{rot}}^\top \hat{k}_{\mathrm{rot}, t}$ を計算する。平均引き補正項 $q^\top \mu_K$ は全トークン $t$ 共通のスカラー定数であるため、**Softmax シフト不変性により計算不要（完全省略）**。
+  - **V 側（出口 1 回）**：回転空間のまま $o_{\mathrm{rot}} = \sum_t p_t \hat{v}_{\mathrm{rot}, t}$ を集約し、出口で 1 回だけ逆 RHT 後に 1 FMA：
+    $$o = \mathrm{RHT}_d(o_{\mathrm{rot}}) \odot (s_{\sigma,V} \odot d_V) + \mu_V$$
+- **ゼロ統計フォールバック**：キャリブレーション統計を持たないモデル／層では $\mu = 0,\ d = 1$（純粋 RHT）として同一カーネルで透過動作する。
+
+### 4.2 単一 FP16 スケール算出と厳密最大表現半径ガード
+
+前処理・RHT 後のベクトル $y \in \mathbb{R}^d$ の $\mathrm{rms} = \sqrt{\frac{1}{d}\sum_i y_i^2}$ と $\mathrm{amax} = \max_i |y_i|$ から、**各レートの実最大表現値（`max_rec_int` / `max_rec`、§2.3 確定値）** を分母として単一 FP16 スケールを決定する：
+
+- **Key 側（`Direct8D-INT8`）**：
+  $$s_{\mathrm{init}}^{(K)} = \mathrm{fp16}\!\left(\mathrm{clip}\!\left(\max\!\left(\mathrm{rms} \cdot c_{\mathrm{base}},\ \frac{\mathrm{amax}}{\mathrm{max\_rec\_int}}\right),\ 10^{-7},\ 65504.0\right)\right)$$
+- **Value 側（`Direct8D-FP16`）**：
+  $$s_{\mathrm{init}}^{(V)} = \mathrm{fp16}\!\left(\mathrm{clip}\!\left(\max\!\left(\mathrm{rms},\ \frac{\mathrm{amax}}{\mathrm{max\_rec}}\right),\ 10^{-7},\ 65504.0\right)\right)$$
+
+- **ゼロ入力規約**：$\mathrm{amax} = 0$ の場合、全インデックス・seed を `0`、`s_vec = fp16(0.0)` として厳密ゼロを復元する。
+- **任意スケール後処理（1 パス完結）**：Value 側の単一スカラー LS 再適合 $s_{\mathrm{ls}} = \mathrm{fp16}(\langle y, \hat{y}_{\mathrm{unit}} \rangle / \|\hat{y}_{\mathrm{unit}}\|^2)$、Key 側のノルム保存補正 $s_{\mathrm{nc}}$ は v2.1 同様オプション対応。
+
+### 4.3 `Sink-16` 連携の厳密契約
+
+シーケンス先頭 16 トークン（`pos < 16`）は FP16 のまま `k_sink_pool` / `v_sink_pool` に保持する。**この際、Sink トークンにも圧縮ページと完全に同一の前処理（$k_{\mathrm{sink}} = \mathrm{RHT}_d((k - \mu_K) \odot u_K)$、$v_{\mathrm{sink}} = \mathrm{RHT}_d((v - \mu_V) \odot u_V)$）を適用して格納すること。**
+
+これにより：
+1. Softmax 内の定数シフト $q^\top \mu_K$ が `pos < 16`（Sink）と `pos >= 16`（圧縮ページ）の全トークンで厳密に一致し、シフト省略の数学的正当性が 100% 保たれる。
+2. Attention 出口の逆 RHT・$d_V$ 乗算・$+\mu_V$ 加算も Sink 寄与分と圧縮ページ寄与分を区別せず 1 回で完結する。
 
 ---
 
-## 5. オンライン符号化仕様（非 Trellis・状態遷移ゼロ・Wave32）
+## 5. オンライン符号化仕様（非 Trellis・Wave32・`__constant__` Direct8D）
 
-### 5.1 2 つの非 Trellis モード（10-bit ブロック seed・同一レイアウト互換）
+### 5.1 2 つの非 Trellis モード（同一レイアウト互換）
 
-すべてのモードは 16 要素ブロック（前半 A: 4 ペア + 後半 B: 4 ペア、10-bit seed）を独立に処理し、**多段状態遷移・Viterbi DP・バックトラックを持たない**。
-
-| モード | 10-bit seed 分割 | 状態遷移 | 探索評価数 | 適用場面 |
-|---|---|---|---:|---|
-| **`indep5`（既定・標準）** | `s_A(5b) \| s_B(5b)`（`g = 0`、完全独立） | **完全ゼロ** | **32 ev/pair** | 標準運用（27 VGPR・Wave32 1 候補/lane・旧 Trellis 超え） |
-| **`ov424`（高精度オプション）** | `a(4b) \| g(2b) \| b(4b)`（`srd.md` 同型 2-half） | **なし（1 段分岐）** | **64 ev/pair** | 3-bit (`k3v3`/`k4v3`) 等で極限精度優先時（旧 Trellis 比 `-10%`） |
+| モード | 10-bit seed 分割 | 探索評価数 | 推奨用途 |
+|---|---|---:|---|
+| **`indep5`（既定）** | `s_A(5b) \| s_B(5b)`（完全独立） | `32 ev/pair` | **`k4v3` / `k4v4` 標準**（Wave32 1 候補/lane、VGPR `29–30`） |
+| **`ov424`（高精度）** | `a(4b) \| g(2b) \| b(4b)`（1 段 2-half） | `64 ev/pair` | **`k3v3` 既定推奨**・`k4v4` 極限精度時（2 候補/lane、VGPR `49–51`） |
 
 ### 5.2 Wave32 完全並列符号化アルゴリズム（DP 用 LDS = 0 B）
 
-1 Wave32（32 レーン）が 1 個の 16 要素ブロックを担当する。
-
-- **`indep5`（既定・完全独立）**:
-  - 共有ビット $g$ すら持たない完全独立最小化：$\min_{s_A \in [0,32)} C_A(s_A) + \min_{s_B \in [0,32)} C_B(s_B)$。
-  - 全 32 候補（5 bit）が `lane ∈ [0..31]` に 1:1 対応する。`half A` を 32 レーン並列で 1 ステップ評価して `shfl_xor(16, 8, 4, 2, 1)` の 5 回で `s_A*` を即確定し、続けて `half B` も同様に `s_B*` を即確定する（共有統合ゼロ・バックトラックゼロ・**全レート 27 VGPR**）。
-- **`ov424`（高精度・[SRD PoC レポート](miscs/srd_poc_report.md#L87-L95) 同型 1 段 2-half）**:
-  - 共通 $g \in \{0, 1, 2, 3\}$（2 bit）を固定すると前半と後半が分離する：
-    $$\min_{a, g, b}\bigl\{C_A(a, g) + C_B(g, b)\bigr\} = \min_{g}\Bigl\{\min_{a} C_A(a, g) + \min_{b} C_B(g, b)\Bigr\}$$
-  - 各ハーフ 64 候補を 1 レーン 2 候補で評価し、$g$ ごとの `minA[g]` / `minB[g]` を `shfl_xor` 3 回ずつで算出、`lanes 0..3` で `minA[g] + minB[g]` の最小 $g$ を 2 回の `shfl_xor` で確定する（バックトラックゼロ）。
-- **勝者確定（共通）**: `lanes 0..7` が勝者 `(s_A*, s_B*)` で全 8 ペアの最終 index `p_0..p_7` を並列確定し、SoA ページ（基底ペイロード + `seed_hi2`）へ格納する。
+1 Wave32（32 レーン）が 1 個の 16 要素ブロックを担当する。残差テーブル `c_td_enc`（最大 512 B、K 用 INT8 / V 用 FP16）は **定数メモリ（`__constant__`）** に常駐させ、グローバルメモリ読込みストールをゼロにする。
 
 ```mermaid
 flowchart LR
-    A["1. RHT + s_vec 算出 (0 B LDS)"] --> B["2. 16 要素ロード & shfl 配信 (0 B LDS)"]
-    B --> C["3. Half A / B 並列評価 (indep5: 32候補=1/lane, ov424: 64候補=2/lane)"]
-    C --> D["4. shfl_xor argmin (indep5: 独立2回, ov424: g=0..3統合 / DP 0)"]
-    D --> E["5. 勝者 seed で 8 ペア並列最終 index 確定 (lanes 0..7, tau=2)"]
+    A["1. (x - mu) * u + RHT + s_vec (0 B LDS)"] --> B["2. 16 要素ロード & shfl 配信"]
+    B --> C["3. Half A/B 並列評価 (c_td_enc 定数参照 + Quad4x LUT j1)"]
+    C --> D["4. shfl_xor argmin (indep5: 独立2回 / ov424: g=0..3統合)"]
+    D --> E["5. 勝者 seed で 8 ペア並列 index 確定 (3b: 8点厳密 / 4b: tau=2)"]
     E --> F["6. sub 完結 SoA ページ + seed_hi2 へ pack 格納"]
 ```
 
-### 5.3 `Quad4x` 均一 2D LUT、`tau=2` 勝者確定、および `gfx1201` 実測性能
+- **距離評価規約（高精度保証）**：均一 $G \times G$ `Quad4x` LUT にはセル中心の事前距離ではなく **最近傍基底インデックス `j1`（`uint8`）** を格納し、実残差ベクトル `|y|` と基底座標 `s_tb[j1]` の正確な距離 `|| |y| - s_tb[j1] ||^2` を評価する。これにより Exact 探索に対する LUT+`tau=2` の近似ロスは **3-bit で `+0.07%〜+0.15%`、4-bit で `+0.45%〜+0.69%`** に収まる。
 
-探索時のペア誤差評価は `Quad4x` 折り畳み $a_0 = |x_0 - d_0|,\ a_1 = |x_1 - d_1|$ ののち均一 $G \times G$ 2D LUT（範囲 $[0, 140]^2$）を引く。勝者確定（1 ブロック 1 回、8 ペア並列）は 3-bit のみ 8 点全走査、4-bit / 5-bit は第 2 近傍表を使う **`tau=2` LUT 比較**（厳密走査との MSE 差 `< 0.14%`）とする。
+### 5.3 `gfx1201` オンライン Encode 実測性能（v2.1 SWAR との同一条件 A/B 含む）
 
-`gfx1201`（Radeon AI PRO R9700、`hipcc -O3`、ランダム入力 1M 座標×50 回計測）での全構成実測値：
+`gfx1201`（Radeon AI PRO R9700、`hipcc -O3`、4.19M 座標 = 262,144 ブロック、勝者 `tau=2` 確定＋パック込み）：
 
-| 構成（10-bit seed Encode カーネル） | VGPR / SGPR | LDS / WG | Spill | Occupancy | 静的 WaveInst/w | 実測速度 (`Gcoords/s`) | 換算 (`M vec(d=256)/s`) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **3-bit `indep5`** *(既定, `G32 i8x2`)* | **`27 / 14`** | **`2,064 B`** | **`0 B`** | **`16 w/SIMD`** | **`38.4`** | **`9.8`** | **`38.37`** |
-| **3-bit `ov424`** (`G32 i8x2`) | `45 / 14` | `2,064 B` | `0 B` | `16 w/SIMD` | `50.2` | `7.6` | `29.86` |
-| **4-bit `indep5`** *(既定, `G48 u8`)* | **`27 / 20`** | **`2,368 B`** | **`0 B`** | **`16 w/SIMD`** | **`36.8`** | **`9.5`** | **`37.17`** |
-| **4-bit `indep5`** (`G32 i8x2` 低遅延) | **`27 / 24`** | **`2,112 B`** | **`0 B`** | **`16 w/SIMD`** | **`36.1`** | **`10.5`** | **`41.08`** |
-| **4-bit `ov424`** (`G48 u8`) | `45 / 20` | `2,368 B` | `0 B` | `16 w/SIMD` | `50.2` | `7.7` | `30.27` |
-| **5-bit `indep5`** *(既定, `G64 u8`)* | **`27 / 24`** | **`4,352 B`** | **`0 B`** | **`16 w/SIMD`** | **`38.5`** | **`7.1`** | **`27.55`** |
-| **5-bit `ov424`** (`G64 u8`) | `45 / 24` | `4,352 B` | `0 B` | `16 w/SIMD` | `51.9` | `6.0` | `23.55` |
+| 構成（v3.0 `Direct8D` Encode） | VGPR / SGPR | LDS (`s_j1 + s_tb`) | Spill | 実測速度 (`Gc/s`) | 換算 (`M vec(d=256)/s`) | vs v2.1 SWAR 同一条件 A/B |
+|---|---:|---:|---:|---:|---:|---:|
+| **3-bit `indep5`** (`G=32`) | **`29 / 15`** | **`1,088 B`** | **`0 B`** | **`9.61`** (`9.39` A/B) | **`37.56`** | `0.985×`（同等） |
+| **3-bit `ov424`** (`G=32`) | `51 / 15` | `1,088 B` | `0 B` | **`6.58`** (`6.91` A/B) | **`25.69`** | **`1.038×`**（高速化） |
+| **4-bit `indep5`** (`G=48`) | **`30 / 21`** | **`2,560 B`** | **`0 B`** | **`7.58`** (`8.02` A/B) | **`29.60`** | `0.997×`（同等） |
+| **4-bit `ov424`** (`G=48`) | `49 / 21` | `2,560 B` | `0 B` | **`6.01`** (`5.78` A/B) | **`23.46`** | `0.999×`（同等） |
 
 > [!TIP]
-> Qwen3.8-27B（16 Full-Attention 層 × 4 KV heads × K/V = 128 ベクトル/トークン、`d=256`）換算で、**4-bit `indep5` の 1,000 トークン一括 Prefill 量子化は全 16 層合計わずか `3.1〜3.4 ms`**（1 層あたり `~0.21 ms`、1 トークンあたり `~3.4 µs`）に収まる。
+> Qwen3.8-27B（16 Full-Attn 層 × 4 KV heads × K/V = 128 ベクトル/tok、`d=256`）換算で、**主力 `k4v3`（`indep5`）の 1,000 トークン一括 Prefill 量子化は全 16 層合計わずか `~3.8 ms`**（1 層あたり `~0.24 ms`）で完了する。
 
 ---
 
 ## 6. 復号化 & 融合 WMMA Attention 仕様（`gfx1201`）
 
-### 6.1 対称 `sub0/sub1` ゼロシャッフル `v_wmma_i32_16x16x16_iu8` $Q K^\top$ カーネル
+### 6.1 $Q K^\top$ 融合 `iu8` WMMA カーネル（`Direct8D-INT8`）
 
-1 Wave32 が `[16 queries × 16 KV tokens]` タイルを担当し、32 次元スライス（WMMA 2 ステップ）ごとに以下を実行する（`lo = lane & 15`, `sub = lane >> 4`）：
+1 Wave32 が `[16 queries × 16 KV tokens]` タイルを担当し、32 次元スライスごとに以下を実行する（`k_tile` LDS `0 B`、単一スケール一気通し、`__umul24` ゼロ）：
 
-1. **Q 前処理（ヘッドごと 1 回のみ）**: `Q_rot = RHT(Q)` を per-head INT8 量子化（`s_q = amax(Q_rot) / 127.0`）し、同時に `row_sum_Q[m] = sum_d Q_i8[m, d]`（厳密整数和）を算出。
-2. **K 復号 → WMMA 直結（`k_tile` LDS 0 B、単一スケール一気通し）**:
-   - `s_tp[K_p]`（`64 B` / `256 B` / `1,024 B` LDS）をワークグループ起動時に 1 回ロード。
-   - 各レーンは自分の `sub` 専用スロット（基底ペイロード）と 16 レーン共通の `seed_hi2[(pg * D32 + d32) * 2 + sub]` を読み、`hi2 = (hi2_word >> (lo * 2)) & 3u` から `(s_A, s_B)` を即座に復元し、`half A` (`b0`) と `half B` (`b1`) を分岐なし・シャッフルなしで `uint8x4` 生成。
-   - `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, false, b0, acc, false)` および `a1, b1` を全次元にわたって **単一 INT32 アキュムレータ `acc` へ一気累積**。
-3. **バイアス補正＆ロジットスケール（ループ後 1 回のみ）**:
-   $$
-   \mathrm{logit}[q, t] = \bigl(\mathrm{acc}[q, t] - 128 \cdot \mathrm{row\_sum\_Q}[q]\bigr) \cdot \frac{s_q[q] \cdot s_{K}[t]}{\sqrt{d}}
-   $$
+1. **Q 前処理（ヘッドごと 1 回）**：$q_{\mathrm{rot}} = \mathrm{RHT}_d(q \odot (s_{\sigma,K} \odot d_K))$ を per-query INT8 量子化し、同時に `row_sum_Q[m] = sum_d Q_i8[m, d]` を算出。
+2. **K 復号 → `iu8` WMMA 直結**：ワークグループ起動時に `s_tp[K_p]` と `s_td[S]`（合計 `320 B〜768 B` LDS）を 1 回ロード。各レーンは `s_td[sA]` / `s_td[sB]` を `ds_load_b64` 1 発ずつで引き、無桁上がり `u8x4` 加算結果をそのまま `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, false, b, acc, false)` へ投入。
+3. **バイアス補正＆ロジットスケール（ループ後 1 回のみ、$q^\top \mu_K$ 補正不要）**：
+   $$\mathrm{logit}[q, t] = \bigl(\mathrm{acc}[q, t] - 128 \cdot \mathrm{row\_sum\_Q}[q]\bigr) \cdot \frac{s_q[q] \cdot s_K[t]}{\sqrt{d}}$$
 
-### 6.2 レート別 `gfx1201` 融合 WMMA カーネル実測値（`hipcc -O3`）
+### 6.2 $P V$ 融合 `f16` WMMA カーネル（`Direct8D-FP16` 標準採用）
 
-`seed_hi2` 読込みを含めても、旧 4 段 Trellis 仕様比で全レートにおいて低 VALU・低 VGPR を維持している：
+v3.0 では V 側を `Direct8D-FP16`（`half2` 直接復元）へ一本化する：
 
-| レート | モード | VGPR / SGPR | **LDS (`s_tp` のみ)** | Spill | 32 次元内ループ ISA（WMMA 2 発 = 16w/lane） |
-|---|---|---:|---:|---:|---|
-| **3-bit** (`12.5 B/32w`) | `indep5` / `ov424` | **`31` / `17`** | **`64 B`** | **`0 B`** | `WMMA=2, VALU=57, DS=8, MEM=5, SALU=8` |
-| **4-bit** (`16.5 B/32w`) | `indep5` / `ov424` | **`32` (`31`) / `15`** | **`256 B`** | **`0 B`** | `WMMA=2, VALU=52, DS=8, MEM=4, SALU=10` |
-| **5-bit** (`20.5 B/32w`) | `indep5` / `ov424` | **`38` (`39`) / `20`** | **`1,024 B`** | **`0 B`** | `WMMA=2, VALU=70, DS=8, MEM=5, SALU=9–11` |
+1. **P 側スケーリング**：Softmax 出力の注意重み $p_{q, t}$ へトークンスケール $s_V[t]$ を事前乗算 $p'_{q, t} = \mathrm{fp16}(p_{q, t} \cdot s_V[t])$。
+2. **V 復号 → `f16` WMMA 直結**：ワークグループ起動時に `s_tp_h2[K_p]` と `s_td_h8[S]`（合計 `640 B〜1,536 B` LDS）を 1 回ロード。各レーンは `s_td_h8[sA]` / `s_td_h8[sB]` を `ds_load_b128` 1 発ずつで引き、**`__hadd2`（`v_pk_add_f16`）で `v8f16` オペランドを直接生成して `v_wmma_f32_16x16x16_f16` へ投入**。
+3. **出口 1 FMA 復元（ヘッドごと 1 回のみ）**：全 KV ページ集約後、逆 RHT を掛けて `o = RHT(o_rot) * (s_sigma_V * d_V) + mu_V` を出力。
 
-*(全 6 組み合わせ＝3/4/5-bit × `indep5`/`ov424` について、`gfx1201` 実機上で `M=64, N=256, D=256` ランダム入力に対し CPU 参照デコーダ・GPU 単独デコーダ・GPU 融合 WMMA $Q K^\top$ の 3 経路で **`max_abs_diff = 0`（bit 完全一致）**、全カーネル **`Occupancy = 16 waves/SIMD`** を確認済み。)*
+### 6.3 `gfx1201` 全構成 融合 WMMA カーネル実測値（`hipcc -O3`, `M=64, 32K tok, D=256`）
 
-### 6.3 $P V$ 計算パスの選択
+| カーネル | レート / モード | VGPR / SGPR | LDS | Spill | 32 次元内ループ ISA（WMMA=2） | 実測スループット | vs v2.1 SWAR |
+|---|---|---:|---:|---:|---|---:|---:|
+| **$Q K^\top$ (`iu8`)** | **3-bit `indep5`** | `37 / 18` | **`320 B`** | `0 B` | `VALU=42, DS=10, MEM=5, SALU=4` | **`47.1 TOPS`** (`0.0228 ms`) | — |
+| **$Q K^\top$ (`iu8`)** | **3-bit `ov424`** | `36 / 18` | **`576 B`** | `0 B` | `VALU=41, DS=10, MEM=5, SALU=4` | **`54.7 TOPS`** (`0.0196 ms`) | — |
+| **$Q K^\top$ (`iu8`)** | **4-bit `indep5`** | **`34 / 18`** | **`512 B`** | `0 B` | **`VALU=37, DS=10, MEM=4, SALU=4`** | **`50.1 TOPS`** (`0.0214 ms`) | **`1.07×`** (`VALU -20%`) |
+| **$Q K^\top$ (`iu8`)** | **4-bit `ov424`** | `34 / 18` | **`768 B`** | `0 B` | `VALU=37, DS=10, MEM=4, SALU=4` | **`48.8 TOPS`** (`0.0220 ms`) | — |
+| **$P V$ (`f16`)** | **3-bit `indep5`** | `44 / 18` | **`640 B`** | `0 B` | **`VALU=42, DS=10, MEM=5, SALU=4`** | **`45.4 TFLOPS`** (`0.0236 ms`) | **`1.86×`** *(vs 4b u8→f16)* |
+| **$P V$ (`f16`)** | **3-bit `ov424`** | `45 / 18` | `1,152 B` | `0 B` | `VALU=41, DS=10, MEM=5, SALU=4` | **`45.0 TFLOPS`** (`0.0239 ms`) | — |
+| **$P V$ (`f16`)** | **4-bit `indep5`** | **`42 / 18`** | **`1,024 B`** | `0 B` | **`VALU=37, DS=10, MEM=4, SALU=4`** | **`36.6 TFLOPS`** (`0.0294 ms`) | **`1.51×`** (`VALU -66%`) |
+| **$P V$ (`f16`)** | **4-bit `ov424`** | `42 / 18` | `1,536 B` | `0 B` | `VALU=37, DS=10, MEM=4, SALU=4` | **`36.0 TFLOPS`** (`0.0298 ms`) | — |
 
-| 構成 | $Q K^\top$ | $P V$ | Attention 全体 LDS 目安 | 特徴 |
-|---|---|---|---|---|
-| **ハイブリッド WMMA（推奨）** | `iu8` WMMA 直結（`k_tile` 0 B） | `p_scaled = fp16(p * s_V)` + FP16 WMMA | **`~13.5 KiB`**（`rotg4` 比 `-38%`） | $P$ の量子化誤差ゼロ・実装最小 |
-| **フル `iu8` WMMA（最小 LDS）** | `iu8` WMMA 直結（`k_tile` 0 B） | `p_scaled` を per-query `uint8` 化 + INT8 `v_tile` (`4 KiB`) + `iu8` WMMA | **`~6–8 KiB`**（`rotg4` 比 `-65%`） | 最大オキュパンシ・超長文脈／高バッチ向け |
+*(全 4 構成の $Q K^\top$ で CPU 参照と **`max_abs_diff = 0`（bit 完全一致）**、全 4 構成の $P V$ で **`max_abs_diff ≤ 6e-6`**、`Spill = 0 B` を実機検証済み。)*
 
 ---
 
 ## 7. 数値契約・机上基準値・検証受け入れゲート
 
 ### 7.1 数値決定論契約
-- すべての浮動小数集約（コードブック RMS・MSE・KL・ロジット誤差・スケール診断）は順序固定 FP64（`sum64` / `sum64_rows` / `dot64`）を用いる。
-- 整数和（`row_sum_Q`・ヒット数・bit 比較）は順序非依存のため `int32` 集計を許可する。
+- すべての浮動小数集約（コードブック・`varlock_em` 重心・前処理統計 $\mu, \sigma$・MSE・KL・ロジット誤差）は順序固定 FP64（`sum64` / `sum64_rows` / `dot64` / `mm64`）を用いる。
+- 整数和（`row_sum_Q`・bit 比較）は順序非依存のため `int32` 集計を許可する。
 
-### 7.2 机上ガウシアン MSE 基準値（独立 65,536 座標、`d=256` 動的単一 FP16 スケール、`sum64` 実測）
+### 7.2 机上基準値（すべて独立 65,536 座標・`d=256`・`sum64` 実測）
 
-| レート（実効 bpc @ `d=256`） | HayateQuant (2D VQ) | `rotg4` (`g=32`) | *(参考)* 旧 4 段 Trellis (`80 ev`) | **`indep5` (`32 ev`, Exact / LUT+`tau=2`)** *(既定)* | **`ov424` (`64 ev`, Exact / LUT+`tau=2`)** *(高精度)* |
-|---|---:|---:|---:|---:|---:|
-| **3-bit** (`3.188 bpc`) | `0.029261` | — | `0.023345` | **`0.022144` / `0.022217`** (`G32`, **`-24.1%`**) | **`0.020721` / `0.020792`** (`G32`, **`-28.9%`**) |
-| **4-bit** (`4.188 bpc`) | `0.007538` | `0.006365` (`4.25`) | `0.005840` | **`0.005569` / `0.005647`** (`G48`, **`-25.1%`**) | **`0.005210` / `0.005283`** (`G48`, **`-29.9%`**) |
-| **5-bit** (`5.188 bpc`) | `0.001941` | `0.001753` (`5.25`) | `0.001469` | **`0.001390` / `0.001426`** (`G64`, **`-26.5%`**) | **`0.001289` / `0.001323`** (`G64`, **`-31.8%`**) |
+#### A. 単一ベクトル等方ガウシアン & 残存スパイク `7σ` MSE（前処理なし単体コーデック比較）
 
-*(括弧内は推奨 LUT＋`tau=2` 勝者確定の HayateQuant 比 MSE 削減率。既定 `indep5` は旧 4 段 Trellis 比 `-2.9%〜-4.8%`、`rotg4` 比 `-11.3%`（4-bit）/ `-18.7%`（5-bit）。高精度 `ov424` は旧 4 段 Trellis 比 `-9.5%〜-10.9%`、`rotg4` 比 `-17.0%`（4-bit）/ `-24.5%`（5-bit）。また外れ値混入＋Student-t の RHT-256 後分布でも、8-bit `ov323` 比で `indep5` が `+0.54〜+0.60 dB`、`ov424` が `+0.85〜+0.91 dB` の一貫した改善を確認済み。)*
+| レート（実効 bpc @ `d=256`） | モード | v2.1 SWAR (Exact / Spike127) | **v3.0 K-INT8 (`Exact` / `LUT+t2` / `Spike`)** | **v3.0 V-FP16 (`Exact` / `LUT+t2` / `Spike`)** |
+|---|---|---:|---:|---:|
+| **3-bit** (`3.188 bpc`) | `indep5` | `0.021724` / `0.035212` | **`0.020831` (`-4.1%`) / `0.020859` / `0.033206`** | **`0.020498` (`-5.6%`) / `0.020526` / `0.031278`** |
+| **3-bit** (`3.188 bpc`) | `ov424` | `0.020081` / `0.032957` | **`0.019701` (`-1.9%`) / `0.019731` / `0.031224`** | **`0.019385` (`-3.5%`) / `0.019398` / `0.029346`** |
+| **4-bit** (`4.188 bpc`) | `indep5` | `0.005303` / `0.018660` | **`0.005234` (`-1.3%`) / `0.005258` / `0.007620` (`-59.2%`)** | **`0.005161` (`-2.7%`) / `0.005191` / `0.007443` (`-60.1%`)** |
+| **4-bit** (`4.188 bpc`) | `ov424` | `0.004959` / `0.017952` | **`0.004906` (`-1.1%`) / `0.004928` / `0.007278` (`-59.5%`)** | **`0.004865` (`-1.9%`) / `0.004898` / `0.006943` (`-61.3%`)** |
+| *(拡張)* **5-bit** (`5.188 bpc`) | `indep5` | `0.001339` / `0.003116` | `0.001318` (`-1.6%`) / `0.001348` / `0.001925` (`-38.2%`) | `0.001298` (`-3.0%`) / `0.001328` / `0.002042` (`-34.4%`) |
+
+#### B. 非均一ガウシアン＋平均＋外れ値・死チャネル発火耐性（`indep5`, `d=256`, calib/eval 分離）
+
+| 分布（`4-bit` / `3-bit V-FP16`） | `rht_only`（旧 v2.1） | **`mean_sqrt`（v3.0 採用）** | *(対照)* `mean_full`（フル $1/\sigma$） |
+|---|---:|---:|---:|
+| 非均一ガウシアン（$\sigma\in[0.25..4.0], \mu=0$） | `0.005283` / `0.021356` | **`0.003386` (`-35.9%`) / `0.013696` (`-35.9%`)** | `0.005370` (`+1.6%`) / `0.021482` (`+0.6%`) |
+| 非均一＋外れ値＋DC 平均 $\mu$ | `0.005251` / `0.021936` | **`0.000861` (`-83.6%`) / `0.003473` (`-84.2%`)** | `0.001217` (`-76.8%`) / `0.004927` (`-77.5%`) |
+| 死チャネル未知発火テスト | `0.005257` / `0.021986` | **`0.001112` (`-78.8%`) / `0.004464` (`-79.7%`)** | `0.010412` (`+98.1%`) / `0.040481` (`+84.1%`) |
+
+#### C. `k4v4` / `k4v3` / `k3v3` エンドツーエンド Attention 比較（非均一 $Q, K, V$・`Q_i8` 量子化込み・$q^\top\mu_K$ 補正ゼロ）
+
+| 構成 | 実効 bpc | Logit SQNR (↑) | **Attn Softmax KL (↓)** | **Attention 出力 SQNR (↑)** |
+|---|---:|---:|---:|---:|
+| `k4v4` v2.1 基準 (`indep5`, RHT のみ) | `4.188` | `20.43 dB` | `0.010563` | `30.13 dB` |
+| **`k4v4` v3.0 (`indep5` / `ov424`)** | **`4.188`** | **`25.37` / `25.78 dB`** | **`0.003290` / `0.003130`** (`-70.4%`) | **`34.93` / `34.89 dB`** (`+4.80 dB`) |
+| `k4v3` v2.1 基準 (`indep5`, RHT のみ) | `3.688` | `20.43 dB` | `0.010563` | `25.47 dB` |
+| **`k4v3` v3.0 (`indep5`, 最良コスパ主力)** | **`3.688`** | **`25.37 dB`** (`+4.94 dB`) | **`0.003290`** (`-68.9%`) | **`31.83 dB`** (`+6.36 dB` / 旧 `k4v4` 比 `+1.70 dB`) |
+| `k3v3` v2.1 基準 (`indep5`, RHT のみ) | `3.188` | `14.37 dB` | `0.042350` | `23.37 dB` |
+| **`k3v3` v3.0 (`ov424`, 最大省 VRAM)** | **`3.188`** | **`19.74 dB`** (`+5.37 dB`) | **`0.012397`** (`-70.7%`) | **`29.19 dB`** (`+5.82 dB`) |
 
 ### 7.3 実装フェーズの受け入れゲート
 
-1. **Bit 完全一致ゲート（必須・プロトタイプ検証済み）**:
-   - 3-bit / 4-bit / 5-bit × `indep5` / `ov424` 全 6 構成について、CPU 参照デコーダ・GPU 単独デコーダ・GPU 融合 `iu8` WMMA（$Q K^\top$）の 3 経路で **`max_abs_diff == 0`**。
-2. **リソース契約ゲート（`gfx1201`・プロトタイプ検証済み）**:
-   - Encode / Decode / 融合 WMMA の全カーネルで **`Scratch Spill = 0 B`**・**`Occupancy = 16 waves/SIMD`**、Encode **`LDS ≤ 4.5 KiB`・`VGPR ≤ 48`**（既定 `indep5` は全レート `27`）、WMMA $Q K^\top$ **`LDS ≤ 1.5 KiB`・`VGPR ≤ 40`**。
-3. **実モデル品質ゲート（対 BF16 KV / 対 `rotg4`）**:
-   - 実モデル（Qwen3.8-27B 等）の RHT-256 + Sink-16 後の K/V テンソルで KL / Top-1 を机上比較し、`indep5` の `k4v4` が `rotg4:k4v4`（`KL ≤ 0.05`, `Top-1 ≥ 95%`）を明確に上回り、`k4v3` / `k3v3` / `k5v3` および `ov424` の速度・品質トレードオフが設計通りであることを確認する。
-   - 長文脈（8K / 32K RULER・`coding_8k`）および DFlash2 投機デコード（`verify_pages`）での Greedy 一致長・スループット回帰なしを確認する。
+1. **ゼロキャリー＆Bit 一致ゲート（必須・検証済み）**：
+   - 全 K 側テーブルが $t_{\max} + td_{\max} \le 126,\ b_p + b_d = 128$ を満たし、全組み合わせ `uint32` パック加算の `exhaustive_diff = 0`。
+   - 3-bit / 4-bit × `indep5` / `ov424` 全構成について、CPU 参照デコーダと GPU 融合 $Q K^\top$（`iu8` WMMA）が **`max_abs_diff = 0`**、GPU 融合 $P V$（`f16` WMMA）が **`max_abs_diff ≤ 1e-4`**。
+2. **リソース・速度契約ゲート（`gfx1201`・検証済み）**：
+   - Encode / $Q K^\top$ / $P V$ 全カーネルで **`Spill = 0 B`**。
+   - $Q K^\top$ `LDS ≤ 1 KiB`・`VGPR ≤ 40`、$P V$ `LDS ≤ 1.6 KiB`・`VGPR ≤ 48`、Encode が v2.1 SWAR 比で速度退行なし（`≥ 0.98×`）。
+3. **前処理＆`Sink-16` 整合ゲート**：
+   - ゼロ統計（$\mu=0, d=1$）時に純粋 RHT 動作へ透過フォールバックすること。
+   - `Sink-16` と圧縮ページの双方に同一の $(\mu, d)$・RHT を適用した際、$q^\top \mu_K$ 省略による Attention 出力誤差が FP16 丸め誤差の範囲内であること。
+4. **実モデル品質ゲート（対 BF16 KV / 対 `rotg4`）**：
+   - 実モデル（Qwen3.8-27B 等）の RoPE 後 K/V 統計を取得して `srd_rd2:k4v3`（主力）・`k4v4`・`k3v3` を評価し、`k4v3` が `rotg4:k4v4`（`KL ≤ 0.05`, `Top-1 ≥ 95%`）を `-13.2%` 省 VRAM のまま上回ること、および長文脈（8K/32K RULER）と投機デコード（`verify_pages`）での回帰がないことを確認する。
