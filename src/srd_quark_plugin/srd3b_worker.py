@@ -8,10 +8,11 @@ with optional cross-config ``block_ldl`` caching and deterministic key ordering.
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from typing import (
     Any,
     Callable,
@@ -30,6 +31,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from .config import _normalize_pattern_tuple, match_layer_pattern
 from .ldlq import block_ldl
 from .numeric import fast_mm, is_fast_math, math_dtype, mm64, sum64_rows, validate_math_mode
 from .rotation import (
@@ -48,6 +50,7 @@ from .srd3b import (
 )
 
 __all__ = [
+    "ALLOWED_SRD3B_OVERRIDE_KEYS",
     "DEFAULT_COL_PARALLEL_MODS",
     "DEFAULT_MOD_TO_STREAM",
     "PackedSRD3BModule",
@@ -87,9 +90,64 @@ DEFAULT_MOD_TO_STREAM: Dict[str, str] = {
 }
 
 
+ALLOWED_SRD3B_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "dense_top_frac",
+        "use_3band_glim",
+        "uniform_g_lim",
+        "quality_g_lim",
+        "balanced_g_lim",
+        "ratios",
+        "hessian_row_sens",
+        "had_k",
+        "had_n",
+        "ldlq_damp",
+        "math_mode",
+        "seed",
+    }
+)
+
+
+def _normalize_srd3b_override_entry(raw_entry: Any) -> Dict[str, Any]:
+    if not isinstance(raw_entry, Mapping):
+        raise ValueError(f"Each entry in layer_overrides must be a mapping, got {type(raw_entry).__name__}")
+    if "pattern" not in raw_entry:
+        raise ValueError(f"Each entry in layer_overrides must contain a 'pattern' key, got {dict(raw_entry)!r}")
+    pats = _normalize_pattern_tuple(raw_entry["pattern"])
+    entry: Dict[str, Any] = {"pattern": pats}
+    for k, v in raw_entry.items():
+        if k == "pattern":
+            continue
+        if k not in ALLOWED_SRD3B_OVERRIDE_KEYS:
+            raise ValueError(
+                f"Unsupported SRD-3b layer_overrides key {k!r}; allowed keys: {sorted(ALLOWED_SRD3B_OVERRIDE_KEYS)}"
+            )
+        if k == "ratios":
+            entry[k] = tuple(float(x) for x in v)
+        elif k in ("dense_top_frac", "ldlq_damp"):
+            entry[k] = float(v)
+        elif k in ("uniform_g_lim", "quality_g_lim", "balanced_g_lim", "had_k", "had_n", "seed"):
+            entry[k] = int(v)
+        elif k in ("use_3band_glim", "hessian_row_sens"):
+            entry[k] = bool(v)
+        elif k == "math_mode":
+            entry[k] = validate_math_mode(str(v))
+        else:
+            entry[k] = v
+    if len(entry) <= 1:
+        raise ValueError(f"layer_overrides entry for {pats!r} specifies no override fields")
+    return entry
+
+
 @dataclass(frozen=True)
 class SRD3BQuantSpec:
-    """Quantization hyperparameters for one SRD-3b + Plan A Dense INT8 pass."""
+    """Quantization hyperparameters for one SRD-3b + Plan A Dense INT8 pass.
+
+    Supports per-layer overrides via ``layer_overrides`` using the exact same
+    glob / ``re:<regex>`` schema as :class:`~srd_quark_plugin.config.SRDConfig`
+    (e.g. ``{"pattern": "*layers.[0-3].self_attn.*", "dense_top_frac": 0.25}`` or
+    ``{"pattern": "*k_proj", "dense_top_frac": 1.0}`` for pure Dense INT8).
+    """
 
     dense_top_frac: float = 0.06
     use_3band_glim: bool = False
@@ -103,6 +161,48 @@ class SRD3BQuantSpec:
     ldlq_damp: float = 0.01
     math_mode: str = "fast_fp32"
     seed: int = 2026
+    layer_overrides: Tuple[Dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        dtf = float(self.dense_top_frac)
+        if (not math.isfinite(dtf)) or not (0.0 <= dtf <= 1.0):
+            raise ValueError(f"dense_top_frac must be in [0, 1], got {self.dense_top_frac}")
+        object.__setattr__(self, "dense_top_frac", dtf)
+        object.__setattr__(self, "ratios", tuple(float(r) for r in self.ratios))
+        object.__setattr__(self, "math_mode", validate_math_mode(self.math_mode))
+        if self.layer_overrides:
+            norm = tuple(_normalize_srd3b_override_entry(e) for e in self.layer_overrides)
+        else:
+            norm = ()
+        object.__setattr__(self, "layer_overrides", norm)
+
+    def resolve_for_layer(
+        self,
+        layer_idx: int,
+        mod_name: str,
+        *,
+        full_name: Optional[str] = None,
+    ) -> "SRD3BQuantSpec":
+        """Return a layer-resolved :class:`SRD3BQuantSpec` with matching ``layer_overrides`` applied in order."""
+        if not self.layer_overrides:
+            return self
+        candidates = [
+            f"layers.{int(layer_idx)}.{mod_name}",
+            f"L{int(layer_idx)}.{mod_name}",
+            str(mod_name),
+        ]
+        if full_name:
+            candidates.insert(0, str(full_name))
+        merged: Dict[str, Any] = {}
+        for ov in self.layer_overrides:
+            pat = ov["pattern"]
+            if any(match_layer_pattern(cand, pat) for cand in candidates):
+                for k, v in ov.items():
+                    if k != "pattern":
+                        merged[k] = v
+        if not merged:
+            return dc_replace(self, layer_overrides=())
+        return dc_replace(self, layer_overrides=(), **merged)
 
 
 @dataclass
@@ -528,6 +628,8 @@ def parallel_quantize_srd3b_modules(
     tp_u16: np.ndarray | torch.Tensor,
     *,
     spec: SRD3BQuantSpec = SRD3BQuantSpec(),
+    spec_by_key: Optional[Mapping[Tuple[int, str], SRD3BQuantSpec]] = None,
+    dense_top_frac_by_key: Optional[Mapping[Tuple[int, str], float]] = None,
     devices: Optional[Sequence[torch.device | str | int]] = None,
     ldl_cache: Optional[StreamLDLCache] = None,
     mod_to_stream: Mapping[str, str] = DEFAULT_MOD_TO_STREAM,
@@ -542,6 +644,11 @@ def parallel_quantize_srd3b_modules(
     all specified GPUs regardless of which layers are selected, caches/reuses
     ``block_ldl`` factorizations per ``(layer_idx, stream)``, and returns results
     in the exact order of ``mod_list``.
+
+    Per-layer spec resolution precedence for each ``(layer_idx, mod_name)``:
+      1. ``spec.resolve_for_layer(layer_idx, mod_name)`` (pattern ``layer_overrides``)
+      2. ``spec_by_key[(layer_idx, mod_name)]`` if provided
+      3. ``dense_top_frac_by_key[(layer_idx, mod_name)]`` if provided
     """
     dev_list = resolve_worker_devices(devices)
     if lib is None and any(d.type == "cuda" for d in dev_list):
@@ -557,12 +664,32 @@ def parallel_quantize_srd3b_modules(
     cache = ldl_cache if ldl_cache is not None else StreamLDLCache()
     col_par_set = frozenset(col_parallel_mods)
 
+    resolved_specs: Dict[Tuple[int, str], SRD3BQuantSpec] = {}
+    for l_idx, m_name in mod_list:
+        key = (int(l_idx), str(m_name))
+        if spec_by_key is not None and key in spec_by_key:
+            eff = spec_by_key[key].resolve_for_layer(key[0], key[1])
+        else:
+            eff = spec.resolve_for_layer(key[0], key[1])
+        if dense_top_frac_by_key is not None and key in dense_top_frac_by_key:
+            eff = dc_replace(eff, dense_top_frac=float(dense_top_frac_by_key[key]))
+        resolved_specs[key] = eff
+
     def _get_layer(idx: int) -> nn.Module:
         return layers[idx]  # type: ignore[index]
 
     def _module_cost(l_idx: int, m_name: str) -> float:
         w = _get_submodule(_get_layer(l_idx), m_name).weight
-        return float(int(w.shape[0]) * int(w.shape[1]))
+        eff = resolved_specs[(int(l_idx), str(m_name))]
+        if eff.use_3band_glim:
+            r_sum = sum(eff.ratios) or 1.0
+            q_frac = eff.ratios[0] / r_sum
+            eff_g = q_frac * float(eff.quality_g_lim) + (1.0 - q_frac) * float(eff.balanced_g_lim)
+        else:
+            eff_g = float(eff.uniform_g_lim)
+        # SRD-3b search cost scales with (1 - dense_top_frac) * eff_g; pure Dense INT8 gets small floor.
+        srd_factor = max(0.05, (1.0 - float(eff.dense_top_frac)) * (eff_g / 256.0))
+        return float(int(w.shape[0]) * int(w.shape[1])) * srd_factor
 
     if group_by_stream:
         # Group modules sharing (layer_idx, stream) so L_d stays resident on one GPU.
@@ -590,18 +717,23 @@ def parallel_quantize_srd3b_modules(
             l_idx, s_name, m_names = item
             layer = _get_layer(l_idx)
             st = all_stats[l_idx][s_name]
-            L_d, d_diag_d = cache.get_or_compute(
-                l_idx,
-                s_name,
-                st,
-                dev,
-                had_k=spec.had_k,
-                damp=spec.ldlq_damp,
-                math_mode=spec.math_mode,
-            )
             tp_d = tp_by_dev[str(dev)]
+            local_ldl: Dict[Tuple[int, float, str], Tuple[torch.Tensor, torch.Tensor]] = {}
             out_local: Dict[Tuple[int, str], PackedSRD3BModule] = {}
             for m_name in m_names:
+                eff_spec = resolved_specs[(l_idx, m_name)]
+                ldl_key = (int(eff_spec.had_k), float(eff_spec.ldlq_damp), str(eff_spec.math_mode))
+                if ldl_key not in local_ldl:
+                    local_ldl[ldl_key] = cache.get_or_compute(
+                        l_idx,
+                        s_name,
+                        st,
+                        dev,
+                        had_k=eff_spec.had_k,
+                        damp=eff_spec.ldlq_damp,
+                        math_mode=eff_spec.math_mode,
+                    )
+                L_d, d_diag_d = local_ldl[ldl_key]
                 lin = _get_submodule(layer, m_name)
                 out_local[(l_idx, m_name)] = quantize_srd3b_module_on_device(
                     l_idx,
@@ -612,11 +744,11 @@ def parallel_quantize_srd3b_modules(
                     d_diag_d,
                     tp_d,
                     dev,
-                    spec=spec,
+                    spec=eff_spec,
                     col_parallel_mods=col_par_set,
                     lib=lib,
                 )
-            del L_d, d_diag_d
+            local_ldl.clear()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
             return out_local
@@ -645,6 +777,7 @@ def parallel_quantize_srd3b_modules(
     def _worker_mod(item: Tuple[int, str], dev: torch.device) -> PackedSRD3BModule:
         l_idx, m_name = item
         s_name = mod_to_stream[m_name]
+        eff_spec = resolved_specs[(l_idx, m_name)]
         layer = _get_layer(l_idx)
         st = all_stats[l_idx][s_name]
         L_d, d_diag_d = cache.get_or_compute(
@@ -652,9 +785,9 @@ def parallel_quantize_srd3b_modules(
             s_name,
             st,
             dev,
-            had_k=spec.had_k,
-            damp=spec.ldlq_damp,
-            math_mode=spec.math_mode,
+            had_k=eff_spec.had_k,
+            damp=eff_spec.ldlq_damp,
+            math_mode=eff_spec.math_mode,
         )
         tp_d = tp_by_dev[str(dev)]
         lin = _get_submodule(layer, m_name)
@@ -667,7 +800,7 @@ def parallel_quantize_srd3b_modules(
             d_diag_d,
             tp_d,
             dev,
-            spec=spec,
+            spec=eff_spec,
             col_parallel_mods=col_par_set,
             lib=lib,
         )

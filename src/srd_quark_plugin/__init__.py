@@ -224,6 +224,7 @@ from .srd3b import (
     wmma_gemm_srd3b_i32,
 )
 from .srd3b_worker import (
+    ALLOWED_SRD3B_OVERRIDE_KEYS,
     DEFAULT_COL_PARALLEL_MODS,
     DEFAULT_MOD_TO_STREAM,
     PackedSRD3BModule,
@@ -407,6 +408,7 @@ __all__ = [
     "wmma_gemm_srd3b_fused",
     "wmma_gemm_srd3b_i32",
     # Multi-GPU work-stealing SRD-3b quantization worker
+    "ALLOWED_SRD3B_OVERRIDE_KEYS",
     "DEFAULT_COL_PARALLEL_MODS",
     "DEFAULT_MOD_TO_STREAM",
     "PackedSRD3BModule",
