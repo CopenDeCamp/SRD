@@ -1408,9 +1408,12 @@ def _pack_quantized_layer_tensors_and_meta(
     )
     N, K = int(q.w_hat.shape[0]), int(q.w_hat.shape[1])
     dense_rows = int(q.dense_q_i8.shape[0]) if q.dense_q_i8 is not None else 0
+    srd_rows = N - dense_rows
 
-    tensors[f"{name}.weight_payload"] = pay_i32
-    tensors[f"{name}.scales"] = scales_t
+    if srd_rows > 0:
+        tensors[f"{name}.weight_payload"] = pay_i32
+        if scales_t.numel() > 0:
+            tensors[f"{name}.scales"] = scales_t
     if q.s_in is not None:
         tensors[f"{name}.s_in"] = torch.from_numpy(np.ascontiguousarray(q.s_in, dtype=np.float32).copy())
     if q.su is not None:
@@ -1422,6 +1425,10 @@ def _pack_quantized_layer_tensors_and_meta(
         tensors[f"{name}.dense_scales"] = torch.from_numpy(np.ascontiguousarray(q.dense_scales).copy())
     if q.inv_row_perm is not None:
         tensors[f"{name}.inv_row_perm"] = torch.from_numpy(np.ascontiguousarray(q.inv_row_perm, dtype=np.int64).copy())
+    if q.act_mu is not None:
+        tensors[f"{name}.act_mu"] = torch.from_numpy(np.ascontiguousarray(q.act_mu, dtype=np.float32).copy())
+    if q.mean_bias is not None:
+        tensors[f"{name}.mean_bias"] = torch.from_numpy(np.ascontiguousarray(q.mean_bias, dtype=np.float32).copy())
     if het_bands and q.band_scales is not None:
         for idx, bs in enumerate(q.band_scales):
             tensors[f"{name}.band_scales_{idx}"] = torch.from_numpy(np.ascontiguousarray(bs).copy())
@@ -1456,6 +1463,8 @@ def _pack_quantized_layer_tensors_and_meta(
         "has_sv": q.sv is not None,
         "dense_rows": dense_rows,
         "has_inv_row_perm": q.inv_row_perm is not None,
+        "has_act_mu": q.act_mu is not None,
+        "has_mean_bias": q.mean_bias is not None,
         "band_meta": q.band_meta,
         "band_align": q.band_align,
         "heterogeneous_bands": het_bands,

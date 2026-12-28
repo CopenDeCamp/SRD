@@ -355,6 +355,20 @@ def test_streaming_end_to_end_overrides_full_int8_and_reload(tmp_path: Path) -> 
     assert res.layer_stats["layers.2.q_proj"]["had_n"] == 32
     assert res.layer_stats["layers.2.q_proj"]["dense_rows"] == 32
 
+    # Verify zero-element tensors (dim == 0) are omitted from safetensors for srd_rows == 0 layers
+    # (required by shelf SafetensorsReader::open which rejects dim == 0).
+    from safetensors import safe_open
+
+    with safe_open(str(exp_dir / "srd_model.safetensors"), framework="pt", device="cpu") as sf:
+        st_keys = set(sf.keys())
+        assert "layers.0.down_proj.weight_payload" not in st_keys
+        assert "layers.0.down_proj.scales" not in st_keys
+        assert "layers.0.down_proj.dense_q_i8" in st_keys
+        assert "layers.0.down_proj.dense_scales" in st_keys
+        for k in st_keys:
+            shape = sf.get_slice(k).get_shape()
+            assert all(d > 0 for d in shape), f"Zero-dimension tensor emitted in safetensors: {k} shape={shape}"
+
     # Verify reload from exported safetensors (including 0-SRD-row full-INT8 layer!)
     loaded = load_srd_safetensors(exp_dir, device="cpu")
     layers = loaded["layers"]

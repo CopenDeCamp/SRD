@@ -84,10 +84,11 @@ def _pack_stacked_linear_module(
     prefix: str,
     mod: SRDStackedLinear,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-    tensors: Dict[str, torch.Tensor] = {
-        f"{prefix}.weight_payload": mod.weight_payload.detach().cpu().contiguous(),
-        f"{prefix}.scales": mod.scales.detach().cpu().contiguous(),
-    }
+    tensors: Dict[str, torch.Tensor] = {}
+    if mod.srd_rows > 0:
+        tensors[f"{prefix}.weight_payload"] = mod.weight_payload.detach().cpu().contiguous()
+        if mod.scales.numel() > 0:
+            tensors[f"{prefix}.scales"] = mod.scales.detach().cpu().contiguous()
     if mod.s_in is not None:
         tensors[f"{prefix}.s_in"] = mod.s_in.detach().cpu().contiguous()
     if mod.su is not None:
@@ -322,8 +323,10 @@ def export_srd_safetensors(
 
         if isinstance(mod, SRDLinear):
             quantized_prefixes.add(name)
-            tensors[f"{name}.weight_payload"] = mod.weight_payload.detach().cpu().contiguous()
-            tensors[f"{name}.scales"] = mod.scales.detach().cpu().contiguous()
+            if mod.srd_rows > 0:
+                tensors[f"{name}.weight_payload"] = mod.weight_payload.detach().cpu().contiguous()
+                if mod.scales.numel() > 0:
+                    tensors[f"{name}.scales"] = mod.scales.detach().cpu().contiguous()
             if mod.s_in is not None:
                 tensors[f"{name}.s_in"] = mod.s_in.detach().cpu().contiguous()
             if mod.su is not None:
@@ -402,9 +405,12 @@ def export_srd_safetensors(
             )
             N, K = int(q.w_hat.shape[0]), int(q.w_hat.shape[1])
             dense_rows = int(q.dense_q_i8.shape[0]) if q.dense_q_i8 is not None else 0
+            srd_rows = N - dense_rows
 
-            tensors[f"{name}.weight_payload"] = pay_i32
-            tensors[f"{name}.scales"] = scales_t
+            if srd_rows > 0:
+                tensors[f"{name}.weight_payload"] = pay_i32
+                if scales_t.numel() > 0:
+                    tensors[f"{name}.scales"] = scales_t
             if q.s_in is not None:
                 tensors[f"{name}.s_in"] = torch.from_numpy(np.ascontiguousarray(q.s_in, dtype=np.float32).copy())
             if q.su is not None:
