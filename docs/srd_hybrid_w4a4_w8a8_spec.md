@@ -182,10 +182,11 @@ Column-parallel 層（`q/k/v`, `gate/up` 等）を TP=2 で出力行分割した
 
 Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中盤〜後半が低い「U 字型」** になる特性を利用し、`models/meta-models/Muse-Glimmer-1.5-30B`（テキスト部 52 層 × 8 線形射影 = 416 Linear）に対して貪欲法で安全に `SRD-3b (W4A4)` の比率を最大化する。
 
-1. **単層 $\Delta\text{KL}$ スキャン**：全 52 層を `SRD-4b (W8A8)` としたベースラインから、1 モジュールずつ `SRD-3b (W4A4, group K=128) + 6% W8A8` に差し替えたときの出力ロジット $\Delta\text{KL}_\ell$ をキャリブレーション 64〜128 サンプルで計測。
-2. **貪欲割り当てとガードレール**：
-   * 固定保護枠：テキスト部の先頭 **Layer 0〜3**、最終 **Layer 50〜51**、および単体 $\Delta\text{KL}$ が閾値を超えた `down_proj`（および必要に応じ高感度の `full_attention` 射影）は **`SRD-4b (W8A8)`** に固定。`embed_tokens`・`lm_head`・Vision 50 層は非量子化（`vision.safetensors` 分離）。
-   * 残余モジュールを $\Delta\text{KL}_\ell$ の昇順に **`SRD-3b (W4A4)`** へ切り替え、評価セットでの **Top-1 一致率が `>= 94.5%`**（BF16 基準・対 4-bit 95% 基準で `-0.5 pp` 以内）を割る直前で停止する。
+1. **単層 $\Delta\text{KL}$ スキャン**：全 52 層を BF16 / `SRD-4b (W8A8)` としたベースラインから、1 モジュールずつ `SRD-3b (W4A4, group K=128) + 6% W8A8` に差し替えたときの出力ロジット $\Delta\text{KL}_\ell$ を検証セットで計測（[`scripts/step3_muse_glimmer_scan.py`](../scripts/step3_muse_glimmer_scan.py)）。
+2. **FLOP 効率基準（$\Delta\text{KL}_\ell / \text{params}_\ell$）での貪欲割り当てとガードレール**：
+   * **Step 3 実測からの重要知見**：素の $\Delta\text{KL}_\ell$ 昇順で並べると、パラメータ比が極小の `k_proj`/`v_proj`（`1.7 M`、`dKL/Gparam ≈ 0.81〜0.89`）が先に入り KL 予算を消費してしまう一方、`mlp.gate_proj` / `mlp.up_proj` / `mlp.down_proj`（各 `132.9 M`、`dKL/Gparam ≈ 0.020〜0.025`）は **FLOP あたり KL コストが約 36〜44 倍優れる**。したがって、**Attention（特に `k_proj`/`v_proj`/`o_proj`）は `SRD-4b (W8A8)` 保護とし、中盤〜後半（特に Layer 14〜49）の MLP（`mlp.gate_proj`/`mlp.up_proj` 優先）から $\Delta\text{KL}_\ell / \text{params}_\ell$ 昇順に `SRD-3b (W4A4)` へ割り当てる**。
+   * 固定保護枠：テキスト部の先頭 **Layer 0〜3**（実測では Layer 4〜13 も高感度）、最終 **Layer 50〜51**、および高感度モジュール（`L5/L6/L9/L13` の MLP・`L19 o_proj` 等）は **`SRD-4b (W8A8)`** に固定。`embed_tokens`・`lm_head`・Vision 50 層は非量子化（`vision.safetensors` 分離）。
+   * 残余モジュールを $\Delta\text{KL}_\ell / \text{params}_\ell$ 昇順に **`SRD-3b (W4A4)`** へ切り替え、独立テストセットでの **Top-1 一致率が `>= 94.5%`** を割る直前で停止する。
 3. **目標バランス**：テキスト部 416 Linear の **50〜60%**（特にパラメータ比率の大きい `mlp.gate_proj` / `mlp.up_proj` `6656×19968` および穏やかな `mlp.down_proj` `19968×6656`）を `SRD-3b (W4A4)` に乗せられれば、Prefill の Linear 全体で **`1.3×〜1.4×`** の明確な実測加速と **約 10% 前後の VRAM 削減** を QAT なしで両立できる。
 
 ---
@@ -196,7 +197,7 @@ Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中�
 | :--- | :---: | :--- | :--- |
 | **Step 1** | **済 (GO)** | `iu4` レーン単位行列テスト ＋ `SRD-3b → i4` + `group K=128` + `had_n=32` マイクロベンチ | `v_wmma_i32_16x16x32_iu4` 連続レーン確定、`K=5120, N=10240`, `M=512..8192` で `SRD-4b (iu8)` 比 **`1.73×〜2.10×`** 実測、`group K=128 (MT=2)` で **`VGPR=171, LDS=512 B, SPILL=0 B`**、全 6 構成 **`max_diff=0`** |
 | **Step 2** | **済 (GO)** | `SRD-3b` 厳密エンコーダ（`s_cost[4][256]` + `per8 d_u2` + `i4` + LDLQ + 6% N-band + `1:4` + §2 白色化 + Plan A） | 独立ホールドアウト 2,048b で **`quality 16.76 dB`** / **`balanced 16.59 dB`**（目標 `>= 16.5 dB` 達成）、合成 `channel_outliers` **`20.17 dB`** / `swiglu_down_proj` **`20.58 dB`**（W4A4 `group K=128`）、全 71 テスト通過 |
-| **Step 3** | 未着手 | `Muse-Glimmer-1.5-30B` 層別 $\Delta\text{KL}$ スキャン & 部分 W4A4 構築 | `models/meta-models/Muse-Glimmer-1.5-30B`（52 層）で貪欲割り当てを実施し、**Top-1 一致率 `>= 94.5%`** を維持できる W4A4 適用率（目標 50%+）を確定（`vision.safetensors` 分離） |
+| **Step 3** | **スキャン済（要 FLOP 効率再評価 / Step 5 検討）** | `Muse-Glimmer-1.5-30B` 層別 $\Delta\text{KL}$ スキャン & 部分 W4A4 構築 | Layer 4〜49 全 368 モジュールの実 `SRD-3b` W4A4 単層 $\Delta\text{KL}$ を完了（[`step3_muse_glimmer_30b_scan.json`](../research/results/step3_muse_glimmer_30b_scan.json)）。素の $\Delta\text{KL}$ 順では `Top-1 >= 94.5%` が `125/416 mods (30.0% mods / 8.3% params, Top-1=94.55%, KLD=0.03164)`、88.5% W4A4 でも `PPL +0.66%` / `Top-5 98.41%`（`Top-1 84.95%`）。**`dKL/params` 順なら同 KL 予算で 2〜4× のパラメータ比率を W4A4 化可能**と判明（次は `dKL/params` 順＋本番 `quality/balanced` での実測および Step 5 QAD 判定へ） |
 | **Step 4** | 未着手 | `Muse-Glimmer-1.5-30B` E2E A/B ベンチ（Hybrid W4A4+W8A8 vs `SRD-4b` 全層 / BF16） | 大バッチ Prefill (`8192×2`) と Decode (`M=1..16`) の双方で速度・VRAM・KLD・Top-1 一致率を実測比較（TP=1 / Plan A TP=2） |
 | **Step 5 (Opt)** | 未着手 | N-band 凍結 QAD（KL 蒸留） | Step 3 で W4A4 適用率が 40% 未満に留まった場合のみ、N-band 6%＋スケール/クリップの軽量 QAD で適用率を押し上げる |
 

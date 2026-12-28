@@ -501,7 +501,7 @@ srd3b_encode_exact_kernel(
     __shared__ float    s_minA[4096];         // 16 KiB
     __shared__ uint16_t s_bestA[4096];        // 8 KiB
     __shared__ float    s_wval[32];           // 0.125 KiB
-    __shared__ uint16_t s_widx[32];           // 0.0625 KiB
+    __shared__ uint32_t s_wU[32];             // 0.125 KiB
     __shared__ uint32_t s_win_U;
     __shared__ float    s_win_err;
     __shared__ uint8_t  s_win_p[8];
@@ -564,95 +564,113 @@ srd3b_encode_exact_kernel(
         idx_hi = (p >> 16) & 0xFFu;
     };
 
-    // Deterministic wave32 + block min reduction over 1024 threads (smaller idx wins ties)
-    auto reduce_min_1024 = [&](float val, uint16_t idx, float &out_val, uint16_t &out_idx) {
+    // Wave-per-g Half A: 32 waves process g = wid, wid+32, ... with ZERO CTA barriers!
+    build_half_cost(0);
+    for (int g = wid; g < G_lim; g += 32) {
+        float best_v = 1e30f;
+        uint32_t best_a = 0u;
+        uint32_t g_hi = (uint32_t)g << 10;
+        #pragma unroll 4
+        for (uint32_t a = (uint32_t)lane; a < 1024u; a += 32u) {
+            uint32_t sA = g_hi | a;
+            uint32_t d0 = (__umul24(sA, kSRD3B_M0_0) >> 2) & 0x33333333u;
+            uint32_t d1 = (__umul24(sA, kSRD3B_M0_1) >> 2) & 0x33333333u;
+            uint32_t i0, i1, i2, i3;
+            pack_pair_idx(d0, i0, i1);
+            pack_pair_idx(d1, i2, i3);
+            float cA = s_cost[0][i0] + s_cost[1][i1] + s_cost[2][i2] + s_cost[3][i3];
+            if (cA < best_v || (cA == best_v && a < best_a)) {
+                best_v = cA;
+                best_a = a;
+            }
+        }
         #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
-            float ov = __shfl_xor(val, off, 32);
-            uint16_t oi = (uint16_t)__shfl_xor((int)idx, off, 32);
-            if (ov < val || (ov == val && oi < idx)) {
-                val = ov;
-                idx = oi;
+            float ov = __shfl_xor(best_v, off, 32);
+            uint32_t oa = (uint32_t)__shfl_xor((int)best_a, off, 32);
+            if (ov < best_v || (ov == best_v && oa < best_a)) {
+                best_v = ov;
+                best_a = oa;
             }
         }
         if (lane == 0) {
-            s_wval[wid] = val;
-            s_widx[wid] = idx;
-        }
-        __syncthreads();
-        if (wid == 0) {
-            float bv = s_wval[lane];
-            uint16_t bi = s_widx[lane];
-            #pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                float ov = __shfl_xor(bv, off, 32);
-                uint16_t oi = (uint16_t)__shfl_xor((int)bi, off, 32);
-                if (ov < bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            if (lane == 0) {
-                out_val = bv;
-                out_idx = bi;
-            }
-        }
-    };
-
-    // --- Half A: sA = (g << 10) | a, a = tid in [0..1023] ---
-    build_half_cost(0);
-    for (int g = 0; g < G_lim; ++g) {
-        uint32_t sA = ((uint32_t)g << 10) | (uint32_t)tid;
-        uint32_t d0 = (__umul24(sA, kSRD3B_M0_0) >> 2) & 0x33333333u;
-        uint32_t d1 = (__umul24(sA, kSRD3B_M0_1) >> 2) & 0x33333333u;
-        uint32_t i0, i1, i2, i3;
-        pack_pair_idx(d0, i0, i1);
-        pack_pair_idx(d1, i2, i3);
-        float cA = s_cost[0][i0] + s_cost[1][i1] + s_cost[2][i2] + s_cost[3][i3];
-
-        float best_v = 0.0f;
-        uint16_t best_i = 0;
-        reduce_min_1024(cA, (uint16_t)tid, best_v, best_i);
-        if (tid == 0) {
             s_minA[g]  = best_v;
-            s_bestA[g] = best_i;
+            s_bestA[g] = (uint16_t)best_a;
         }
-        __syncthreads();
-    }
-
-    // --- Half B: sB = (b << 12) | g, b = tid in [0..1023] ---
-    build_half_cost(1);
-    if (tid == 0) {
-        s_win_err = 1e30f;
-        s_win_U   = 0u;
     }
     __syncthreads();
 
-    for (int g = 0; g < G_lim; ++g) {
+    // Wave-per-g Half B: ZERO CTA barriers inside loop!
+    build_half_cost(1);
+    float w_best_tot = 1e30f;
+    uint32_t w_best_U = 0u;
+
+    for (int g = wid; g < G_lim; g += 32) {
         float cA_min = s_minA[g];
-        if (cA_min >= s_win_err) continue; // exact branch-and-bound prune!
+        // Broadcast wave-local upper bound from lane 0 for exact branch-and-bound prune
+        float w_ub = __shfl(w_best_tot, 0, 32);
+        if (cA_min >= w_ub) continue;
 
-        uint32_t sB = ((uint32_t)tid << 12) | (uint32_t)g;
-        uint32_t d0 = (__umul24(sB, kSRD3B_M0_0) >> 2) & 0x33333333u;
-        uint32_t d1 = (__umul24(sB, kSRD3B_M0_1) >> 2) & 0x33333333u;
-        uint32_t i0, i1, i2, i3;
-        pack_pair_idx(d0, i0, i1);
-        pack_pair_idx(d1, i2, i3);
-        float cB = s_cost[0][i0] + s_cost[1][i1] + s_cost[2][i2] + s_cost[3][i3];
-
-        float best_v = 0.0f;
-        uint16_t best_b = 0;
-        reduce_min_1024(cB, (uint16_t)tid, best_v, best_b);
-        if (tid == 0) {
-            float tot = cA_min + best_v;
-            uint32_t cand_U = (uint32_t)s_bestA[g] | ((uint32_t)g << 10) | ((uint32_t)best_b << 22);
-            if (tot < s_win_err || (tot == s_win_err && cand_U < s_win_U)) {
-                s_win_err = tot;
-                s_win_U   = cand_U;
+        float best_v = 1e30f;
+        uint32_t best_b = 0u;
+        uint32_t g_lo = (uint32_t)g;
+        #pragma unroll 4
+        for (uint32_t hb = (uint32_t)lane; hb < 1024u; hb += 32u) {
+            uint32_t sB = (hb << 12) | g_lo;
+            uint32_t d0 = (__umul24(sB, kSRD3B_M0_0) >> 2) & 0x33333333u;
+            uint32_t d1 = (__umul24(sB, kSRD3B_M0_1) >> 2) & 0x33333333u;
+            uint32_t i0, i1, i2, i3;
+            pack_pair_idx(d0, i0, i1);
+            pack_pair_idx(d1, i2, i3);
+            float cB = s_cost[0][i0] + s_cost[1][i1] + s_cost[2][i2] + s_cost[3][i3];
+            if (cB < best_v || (cB == best_v && hb < best_b)) {
+                best_v = cB;
+                best_b = hb;
             }
         }
-        __syncthreads();
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = __shfl_xor(best_v, off, 32);
+            uint32_t ob = (uint32_t)__shfl_xor((int)best_b, off, 32);
+            if (ov < best_v || (ov == best_v && ob < best_b)) {
+                best_v = ov;
+                best_b = ob;
+            }
+        }
+        if (lane == 0) {
+            float tot = cA_min + best_v;
+            uint32_t cand_U = (uint32_t)s_bestA[g] | ((uint32_t)g << 10) | (best_b << 22);
+            if (tot < w_best_tot || (tot == w_best_tot && cand_U < w_best_U)) {
+                w_best_tot = tot;
+                w_best_U   = cand_U;
+            }
+        }
     }
+
+    if (lane == 0) {
+        s_wval[wid] = w_best_tot;
+        s_wU[wid]   = w_best_U;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float bv = s_wval[lane];
+        uint32_t bU = s_wU[lane];
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            uint32_t oU = (uint32_t)__shfl_xor((int)bU, off, 32);
+            if (ov < bv || (ov == bv && oU < bU)) {
+                bv = ov;
+                bU = oU;
+            }
+        }
+        if (lane == 0) {
+            s_win_err = bv;
+            s_win_U   = bU;
+        }
+    }
+    __syncthreads();
 
     // --- Recover exact p[0..7] for winning U (8 threads, 1 per group) ---
     if (tid < 8) {

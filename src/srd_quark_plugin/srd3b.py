@@ -268,9 +268,9 @@ def decode_srd3b_gpu(payloads_d: Any, t_nibble_d: Any, *, lib: Optional[ctypes.C
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_decode_launch(pay.data_ptr(), tp.data_ptr(), out.data_ptr(), nb, 256)
-            if rc != 0:
-                raise RuntimeError(f"srd3b_decode_launch failed with HIP error {rc}")
-            torch.cuda.synchronize(dev)
+    if rc != 0:
+        raise RuntimeError(f"srd3b_decode_launch failed with HIP error {rc}")
+    torch.cuda.synchronize(dev)
     return out.reshape(*orig_shape, 32)
 
 
@@ -412,9 +412,9 @@ def wmma_gemm_srd3b_fused(
                 sW_c.data_ptr(), sv_ptr, mb_ptr, pm_ptr, out.data_ptr(),
                 M, N, K,
             )
-            if rc != 0:
-                raise RuntimeError(f"srd3b_wmma_fused_launch failed with HIP error {rc}")
-            torch.cuda.synchronize(dev)
+    if rc != 0:
+        raise RuntimeError(f"srd3b_wmma_fused_launch failed with HIP error {rc}")
+    torch.cuda.synchronize(dev)
     return out
 
 
@@ -629,9 +629,9 @@ def quantize_activations_k128_gpu(
                 X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4),
                 out_a4.data_ptr(), out_s4.data_ptr(), a8_ptr, s8_ptr, M, K,
             )
-            if rc != 0:
-                raise RuntimeError(f"srd3b_quantize_act_k128_launch failed with HIP error {rc}")
-            torch.cuda.synchronize(dev)
+    if rc != 0:
+        raise RuntimeError(f"srd3b_quantize_act_k128_launch failed with HIP error {rc}")
+    torch.cuda.synchronize(dev)
     if also_a8:
         return out_a4, out_s4, out_a8, out_s8
     return out_a4, out_s4
