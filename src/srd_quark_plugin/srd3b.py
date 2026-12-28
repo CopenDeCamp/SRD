@@ -265,6 +265,7 @@ def decode_srd3b_gpu(payloads_d: Any, t_nibble_d: Any, *, lib: Optional[ctypes.C
     out = torch.empty((nb, 32), dtype=torch.int8, device=dev)
     if lib is None:
         lib = load_srd3b_lib()
+    torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_decode_launch(pay.data_ptr(), tp.data_ptr(), out.data_ptr(), nb, 256)
@@ -347,15 +348,16 @@ def wmma_gemm_srd3b_i32(
     C_out = torch.empty((M, N), dtype=torch.int32, device=dev)
     if lib is None:
         lib = load_srd3b_lib()
+    torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_wmma_i32_launch(
                 int(mt), int(nt), A_c.data_ptr(), W_c.data_ptr(), tp_c.data_ptr(),
                 C_out.data_ptr(), M, N, K,
             )
-            if rc != 0:
-                raise RuntimeError(f"srd3b_wmma_i32_launch failed with HIP error {rc}")
-            torch.cuda.synchronize(dev)
+    if rc != 0:
+        raise RuntimeError(f"srd3b_wmma_i32_launch failed with HIP error {rc}")
+    torch.cuda.synchronize(dev)
     return C_out
 
 
@@ -398,12 +400,16 @@ def wmma_gemm_srd3b_fused(
     W_c = W_tiles.to(device=dev).contiguous()
     tp_c = t_nibble_d.to(device=dev, dtype=torch.uint16).contiguous()
     sW_c = scale_W.to(device=dev, dtype=torch.float32).contiguous()
-    sv_ptr = sv.to(device=dev, dtype=torch.float32).contiguous().data_ptr() if sv is not None else 0
-    mb_ptr = mean_bias.to(device=dev, dtype=torch.float32).contiguous().data_ptr() if mean_bias is not None else 0
-    pm_ptr = row_perm.to(device=dev, dtype=torch.int32).contiguous().data_ptr() if row_perm is not None else 0
+    sv_c = sv.to(device=dev, dtype=torch.float32).contiguous() if sv is not None else None
+    mb_c = mean_bias.to(device=dev, dtype=torch.float32).contiguous() if mean_bias is not None else None
+    pm_c = row_perm.to(device=dev, dtype=torch.int32).contiguous() if row_perm is not None else None
+    sv_ptr = sv_c.data_ptr() if sv_c is not None else 0
+    mb_ptr = mb_c.data_ptr() if mb_c is not None else 0
+    pm_ptr = pm_c.data_ptr() if pm_c is not None else 0
     out = torch.empty((M, N), dtype=torch.float32, device=dev)
     if lib is None:
         lib = load_srd3b_lib()
+    torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_wmma_fused_launch(
@@ -576,6 +582,7 @@ def encode_srd3b_exact(
         b1 = min(B, b0 + chunk)
         nb = b1 - b0
         xb = X_scaled[b0:b1].contiguous()
+        torch.cuda.synchronize(dev)
         with _HIP3B_LOCK:
             with torch.cuda.device(dev):
                 rc = lib.srd3b_encode_exact_launch(
@@ -584,7 +591,7 @@ def encode_srd3b_exact(
                 )
         if rc != 0:
             raise RuntimeError(f"srd3b_encode_exact_launch failed with HIP error {rc}")
-    torch.cuda.synchronize(dev)
+        torch.cuda.synchronize(dev)
 
     if return_device:
         return out_pay_d, out_err_d
@@ -611,8 +618,10 @@ def quantize_activations_k128_gpu(
     dev = X.device
     M, K = int(X.shape[0]), int(X.shape[1])
     X_c = X.to(device=dev, dtype=torch.float32).contiguous()
-    mu_ptr = mu.to(device=dev, dtype=torch.float32).contiguous().data_ptr() if mu is not None else 0
-    su_ptr = su_whitened.to(device=dev, dtype=torch.float32).contiguous().data_ptr() if su_whitened is not None else 0
+    mu_c = mu.to(device=dev, dtype=torch.float32).contiguous() if mu is not None else None
+    su_c = su_whitened.to(device=dev, dtype=torch.float32).contiguous() if su_whitened is not None else None
+    mu_ptr = mu_c.data_ptr() if mu_c is not None else 0
+    su_ptr = su_c.data_ptr() if su_c is not None else 0
 
     out_a4 = torch.empty((M, K // 8), dtype=torch.int32, device=dev)
     out_s4 = torch.empty((M, K // 128), dtype=torch.float32, device=dev)
@@ -623,6 +632,7 @@ def quantize_activations_k128_gpu(
 
     if lib is None:
         lib = load_srd3b_lib()
+    torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_quantize_act_k128_launch(

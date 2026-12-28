@@ -474,7 +474,11 @@ def quantize_srd3b_module_on_device(
     Deterministic with respect to ``(layer_idx, mod_name, spec)`` and independent
     of which GPU executes the task.
     """
-    W_f32 = weight.detach().to(device=device, dtype=torch.float32)
+    if weight.device.type == "cuda" and device.type == "cuda" and weight.device != device:
+        # Stage through host RAM instead of concurrent cross-GPU P2P while source GPU executes BLAS.
+        W_f32 = weight.detach().to(device="cpu", dtype=torch.float32).to(device=device)
+    else:
+        W_f32 = weight.detach().to(device=device, dtype=torch.float32)
     N, K = int(W_f32.shape[0]), int(W_f32.shape[1])
     K32 = K // 32
 
@@ -659,7 +663,17 @@ def parallel_quantize_srd3b_modules(
         if isinstance(tp_u16, torch.Tensor)
         else torch.from_numpy(np.ascontiguousarray(tp_u16).copy())
     )
-    tp_by_dev: Dict[str, torch.Tensor] = {str(d): tp_cpu.to(device=d) for d in dev_list}
+    tp_by_dev: Dict[str, torch.Tensor] = {}
+    for d in dev_list:
+        if d.type == "cuda":
+            # Warm up rocBLAS/hipBLASLt handles on the main thread before multi-GPU worker threads start.
+            with torch.cuda.device(d):
+                z32 = torch.zeros((4, 4), dtype=torch.float32, device=d)
+                _ = torch.mm(z32, z32)
+                z64 = torch.zeros((4, 4), dtype=torch.float64, device=d)
+                _ = torch.mm(z64, z64)
+                torch.cuda.synchronize(d)
+        tp_by_dev[str(d)] = tp_cpu.to(device=d)
 
     cache = ldl_cache if ldl_cache is not None else StreamLDLCache()
     col_par_set = frozenset(col_parallel_mods)
@@ -749,8 +763,6 @@ def parallel_quantize_srd3b_modules(
                     lib=lib,
                 )
             local_ldl.clear()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
             return out_local
 
         grouped_res, stats = dispatch_work_stealing(
@@ -805,8 +817,6 @@ def parallel_quantize_srd3b_modules(
             lib=lib,
         )
         del L_d, d_diag_d
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
         return res
 
     return dispatch_work_stealing(
