@@ -2,7 +2,7 @@
 
 AMD RDNA4（`gfx1201` / Radeon AI PRO R9700）の Packed INT8 WMMA（`v_wmma_i32_16x16x16_iu8`）向けに設計された、非 Trellis・状態遷移なし・厳密 `4.000 payload bpw` の 4-bit 量子化方式 **SRD（Seeded Residual Dither）** の実装・評価リポジトリです。
 
-詳細レポートは [`docs/srd.md`](docs/srd.md) を参照してください。
+仕様書は [`docs/srd.md`](docs/srd.md)、PoC 実測レポートは [`docs/miscs/srd_poc_report.md`](docs/miscs/srd_poc_report.md) を参照してください。
 
 ## 特徴
 
@@ -10,12 +10,12 @@ AMD RDNA4（`gfx1201` / Radeon AI PRO R9700）の Packed INT8 WMMA（`v_wmma_i32
   - 32 重み（4 重み × 8 グループ）を 16 バイト（`4 × uint32` 対称 WMMA 配置）に格納。
   - 16 KiB の 4D コードブック `Tp[4096, 4]`（`[-95, +95]` を `+97` バイアスした `uint8x4`）を LDS に常駐させ、1 回の `ds_load_b32` で 4 重みを一括取得（`0.25 DS/w`）。
   - 共有 32-bit seed `U`（`local_a 10b | shared_g 12b | local_b 10b`）から `v_mul_u32_u24` 1 命令で 4 バイト分の 6-bit SWAR ディザ $d \in [0, 63]^4$ を生成し、桁上がりゼロで加算：
-    - `u8x4 = Tp_biased[p_g] + d`（値域 `[2, 255]`、WMMA `unsigned B` へ直結）
-    - `i8x4 = u8x4 ^ 0x80808080`（符号付き INT8 `[-126, +127]`）
+    - `u8x4 = Tp_biased[p_g] + d`（値域 `[2, 255]`、無桁上がり中間表現）
+    - `i8x4 = u8x4 ^ 0x80808080`（符号付き INT8 `[-126, +127]`、WMMA `signed B` へ直結・`row_sum_A` 補正不要）
 - **`gfx1201` 復号性能（実測・`max_diff = 0` bit 完全一致）**
-  - 静的復号 ISA：`SRD-raw0-u8` で **`1.875 inst/w`**（`1.625 VALU/w + 0.250 DS/w`）。手最適化 EXL3-INT8（`6.000 inst/w`）の **約 1/3**、Overlap32-G12（`7.625 inst/w`）の **約 1/4**。
-  - 計算律速復号プロキシ：**`0.2897 ps/w`**（EXL3-INT8 比 **`2.33x〜2.35x`**、G12 比 **`3.83x`**）。
-  - 融合 WMMA GEMM（`K=5120, N=10240`）：`M=16` で **`55.8 TOPS`**（EXL3-i8 比 **`2.08x`**、非圧縮 Dense INT8 比 **`1.56x`**）、`M=512` で **`66.0 TOPS`**（EXL3-i8 比 **`1.72x`**）。
+  - 静的復号 ISA：`SRD-raw0-i8` で **`2.125 inst/w`**（`1.875 VALU/w + 0.250 DS/w`）。手最適化 EXL3-INT8（`6.000 inst/w`）の **約 1/2.8**、Overlap32-G12（`7.625 inst/w`）の **約 1/3.6**。
+  - 計算律速復号プロキシ：**`0.3092 ps/w`**（EXL3-INT8 比 **`2.19x`**、G12 比 **`3.59x`**）。
+  - 融合 WMMA GEMM（`K=5120, N=10240`）：`M=16` で **`56.7 TOPS`**（EXL3-i8 比 **`2.11x`**、非圧縮 Dense INT8 比 **`1.58x`**）、`M=512` で **`66.5 TOPS`**（EXL3-i8 比 **`1.73x`**）。
 - **高速・100% 決定論的 GPU オフラインエンコーダ（`srd_encode_fast_kernel`）**
   - 非一様 `32^4` 4D LUT（シフト索引・乗算ゼロ、`k=1` 4 MiB / `k=2` 8 MiB）＋純 LDS `16^4` 2-bit 厳密下界ビットマップ（48 KiB LDS）＋Wave32 圧縮＋1024 スレッド（32 waves/CU、`VGPR=80, spill=0`）。
   - 単一スレッド `TA` 二分探索・bitonic sort・ラウンド同期 Half B 探索・上位 `M=4` 候補の厳密 4,096 点 FP32 再評価により、**再実行差分 `0`（100% bit-exact 決定性）** と **デコーダ 4 経路（Python 参照 / NumPy / HIP 単独 / Fused WMMA）完全一致** を保証。
@@ -93,7 +93,8 @@ research/exl3_int8/             EXL3-INT8 (mul24) 対照実装（shelf/tools/qua
   kernels/exl3_int8.hip         Python.h 非依存 HIP 共有ライブラリ（Viterbi 量子化・Trellis パック）
   results/                      比較ベンチマーク結果 JSON
 
-docs/srd.md                    SRD 詳細設計・実測レポート
+docs/srd.md                    SRD 仕様書（ペイロード・SWAR 復号・回転・N-banding・srd_v1 形式）
+docs/miscs/srd_poc_report.md   SRD PoC レポート・ベンチマーク実測結果
 vendor/Quark/                   AMD Quark 参照ツリー
 ```
 

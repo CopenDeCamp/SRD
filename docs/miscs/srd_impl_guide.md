@@ -2,7 +2,7 @@
 
 本書は、SRD（Phase 1: ブロック Hadamard 回転＋`su`/`sv` RMS スケール吸収、Phase 2: 32 列ブロック LDLQ、Phase 3: 出力感度 $\mathrm{diag}(H_O)$ による $N$ 方向帯分割＋上位 2% Dense INT8 保持）を、**実推論エンジン（`gfx1201` / RDNA4 融合 WMMA カーネル）および Tensor Parallel（TP=2 等）構成へ実装・統合するための設計規約と注意点**をまとめたものです。
 
-基本仕様・ベンチマーク実測値は `docs/srd.md`、参照実装は `src/srd_quark_plugin/` を参照してください。
+基本仕様は `docs/srd.md`、ベンチマーク実測値は `docs/miscs/srd_poc_report.md`、参照実装は `src/srd_quark_plugin/` を参照してください。
 
 ---
 
@@ -157,7 +157,7 @@ __global__ void srd_wmma_gemm_epilogue_kernel(
 
 ## 4. 2% Dense INT8 保持＋出力 FWHT を単一融合カーネルへ収める設計
 
-`docs/srd.md` セクション 5.3 のとおり、`M=16`（デコード域）の `K=5120, N=10240` GEMM は **`0.030 ms`（30 μs）** で完了します。もし Dense INT8 帯の GEMM や出力 FWHT や `inv_row_perm` を別カーネルで起動すると、HIP カーネル起動遅延（各 5〜10 μs）だけでせっかくの `2x` 速度優位が失われます。
+`docs/miscs/srd_poc_report.md` セクション 5.3 のとおり、`M=16`（デコード域）の `K=5120, N=10240` GEMM は **`0.030 ms`（30 μs）** で完了します。もし Dense INT8 帯の GEMM や出力 FWHT や `inv_row_perm` を別カーネルで起動すると、HIP カーネル起動遅延（各 5〜10 μs）だけでせっかくの `2x` 速度優位が失われます。
 
 これを防ぐため、Stage 2 カーネル内で以下をすべて 1 グリッドへ融合します。
 
@@ -224,7 +224,7 @@ SWAR 復元（`u8x4 = s_tp[p_g] + d`）では、バイアス `+97` 済みのコ�
 4. **`int32` アキュムレータのオーバーフロー余裕が 2 倍**：
    - `u8` は常に正（平均 `~128`）のため入力 `A` の平均偏りで累積値が片側へ約 2 倍速く膨らみますが、`i8` は 0 中心対称でレンジ余裕が大きくなります。
 
-#### `gfx1201` 実測データに見る純粋復号と実融合 GEMM の逆転（`docs/srd.md` セクション 5.2〜5.3）
+#### `gfx1201` 実測データに見る純粋復号と実融合 GEMM の逆転（`docs/miscs/srd_poc_report.md` セクション 5.2〜5.3）
 
 - **純粋復号プロキシ**（`row_sum_a` なし・VALU 律速）：
   - `raw0_u8`: `0.2897 ps/w`（`1.875 inst/w`） vs `raw0_i8`: `0.3092 ps/w`（`2.125 inst/w`） → 純粋復号単体では `u8` が **`+6.7%`** 高速。

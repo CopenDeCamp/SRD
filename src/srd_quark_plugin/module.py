@@ -504,7 +504,7 @@ class SRDLinear(nn.Module):
             A_pad = A_i8
 
         tiles = self._get_wmma_tiles(x_2d_f32.device)
-        C_i32 = wmma_gemm_srd(A_pad, tiles, self.tp_biased, self.dmode, unsigned_b=True)[:M]
+        C_i32 = wmma_gemm_srd(A_pad, tiles, self.tp_biased, self.dmode)[:M]
         out = C_i32.to(torch.float32) * scale_a[:, None]
         s_f32 = self.scales.to(device=x_2d_f32.device, dtype=torch.float32)
         if self.scale_mode == "per_channel":

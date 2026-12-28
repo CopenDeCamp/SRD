@@ -478,8 +478,8 @@ def test_codec_pack_unpack_and_decode_bit_exact() -> None:
 
     if _cuda_available():
         isa = count_srd_isa()
-        assert "srd_raw0_u8" in isa
-        assert isa["srd_raw0_u8"]["inst_per_weight"] < 2.0, f"Unexpected ISA: {isa['srd_raw0_u8']}"
+        assert "srd_raw0_i8" in isa
+        assert isa["srd_raw0_i8"]["inst_per_weight"] <= 2.25, f"Unexpected ISA: {isa['srd_raw0_i8']}"
 
 
 def test_fast_encoder_determinism_and_quality() -> None:

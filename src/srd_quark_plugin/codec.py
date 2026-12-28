@@ -460,7 +460,7 @@ def load_srd_lib(rebuild: bool = False) -> ctypes.CDLL:
     lib.srd_proxy_launch.restype = I
     lib.srd_proxy_launch.argtypes = [I, P, P, P, P, I, I]
     lib.srd_wmma_launch.restype = I
-    lib.srd_wmma_launch.argtypes = [I, I, P, P, P, P, P, I, I, I]
+    lib.srd_wmma_launch.argtypes = [I, I, P, P, P, P, I, I, I]
     _LIB_CACHE[key] = lib
     return lib
 
@@ -736,10 +736,9 @@ def wmma_gemm_srd(
     tp_biased_d: Any,
     dmode: int,
     *,
-    unsigned_b: bool = True,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Any:
-    """Execute fused ``gfx1201`` WMMA GEMM: ``C[M, N] = A_i8[M, K] @ B_deq[N, K]^T`` (INT32)."""
+    """Execute fused ``gfx1201`` signed INT8 WMMA GEMM: ``C[M, N] = A_i8[M, K] @ B_deq[N, K]^T`` (INT32)."""
     import torch
 
     if A_i8.dtype != torch.int8 or A_i8.ndim != 2:
@@ -751,22 +750,22 @@ def wmma_gemm_srd(
         raise ValueError(f"Incompatible W_tiles {tuple(W_tiles.shape)} for A_i8 ({M}, {K})")
     if M % 16 != 0 or N % 16 != 0 or K % 32 != 0:
         raise ValueError(f"WMMA requires M%16==0, N%16==0, K%32==0; got ({M}, {N}, {K})")
+    if int(dmode) not in (0, 1):
+        raise ValueError(f"dmode must be 0 or 1, got {dmode}")
 
     mt = 4 if (M % 64 == 0) else (2 if (M % 32 == 0) else 1)
-    mode = int(dmode) if unsigned_b else (2 + int(dmode))
+    mode = int(dmode)
     dev = A_i8.device
     A_c = A_i8.contiguous()
     W_c = W_tiles.to(device=dev, dtype=torch.int32).contiguous()
     tp_c = tp_biased_d.to(device=dev, dtype=torch.int32).contiguous()
-    # Exact integer row sum (order-independent for int32; keep explicit int32 dtype!).
-    row_sum_A = A_c.to(torch.int32).sum(dim=1, dtype=torch.int32).contiguous()
     C_out = torch.empty((M, N), dtype=torch.int32, device=dev)
     if lib is None:
         lib = load_srd_lib()
     with torch.cuda.device(dev):
         rc = lib.srd_wmma_launch(
             mode, mt, A_c.data_ptr(), W_c.data_ptr(), tp_c.data_ptr(),
-            row_sum_A.data_ptr(), C_out.data_ptr(), M, N, K,
+            C_out.data_ptr(), M, N, K,
         )
         if rc != 0:
             raise RuntimeError(f"srd_wmma_launch failed with HIP error {rc}")
@@ -786,13 +785,10 @@ def count_srd_isa() -> Dict[str, Dict[str, float]]:
         )
     asm = asm_path.read_text()
     labels = [
-        (0, "srd_raw0_u8"),
-        (1, "srd_raw2_u8"),
-        (2, "srd_raw0_i8"),
-        (3, "srd_raw2_i8"),
-        (4, "g12_lds_i8"),
-        (5, "exl3_u8_opt"),
-        (6, "exl3_i8_opt"),
+        (0, "srd_raw0_i8"),
+        (1, "srd_raw2_i8"),
+        (2, "g12_lds_i8"),
+        (3, "exl3_i8_opt"),
     ]
     out: Dict[str, Dict[str, float]] = {}
     for mode, name in labels:

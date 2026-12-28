@@ -17,8 +17,8 @@
 //   raw2 (dmode=1): d = (__umul24(s_half, kM0[q]) >> 2) & 0x3F3F3F3Fu   (6-bit/byte in [0..63])
 //
 // Reconstruction (4 weights in parallel per uint32 DWORD, zero inter-byte carry):
-//   u8x4 = Tp_biased[p_g] + d           (unsigned uint8x4 = q + 128 in [2..255], direct WMMA iu8 B!)
-//   i8x4 = u8x4 ^ 0x80808080u           (signed int8x4 in [-126..+127])
+//   u8x4 = Tp_biased[p_g] + d           (unsigned uint8x4 intermediate = q + 128 in [2..255])
+//   i8x4 = u8x4 ^ 0x80808080u           (signed int8x4 in [-126..+127], direct signed WMMA iu8 B!)
 //
 // On gfx1201 Wave32 (v_wmma_i32_16x16x16_iu8):
 //   - Lanes 0..15  (sub_half=0) decode (p0, p1) for k=0..7  and (p4, p5) for k=16..23
@@ -1020,15 +1020,13 @@ __global__ void g12_encode_exact(
 
 // =========================================================================
 // 3. WMMA-Aligned 16-Weight Pair Decoders (Shared by Proxy & Fused WMMA GEMM)
+//    All paths emit signed INT8 (B_SIGNED=true) — zero row_sum_A overhead.
 //    MODE:
-//      0: SRD-raw0-u8   (p & 0x3F3F3F3F, unsigned B for WMMA iu8)
-//      1: SRD-raw2-u8   ((p>>2) & 0x3F3F3F3F, unsigned B for WMMA iu8)
-//      2: SRD-raw0-i8   (p & 0x3F3F3F3F, signed INT8 with ^0x80808080)
-//      3: SRD-raw2-i8   ((p>>2) & 0x3F3F3F3F, signed INT8 with ^0x80808080)
-//      4: G12-i8          (Overlap32-G12 mul24, 4 KiB LDS, signed INT8)
-//      5: EXL3-u8         (Hand-tuned EXL3-INT8 mul24, unsigned B for WMMA iu8)
-//      6: EXL3-i8         (Hand-tuned EXL3-INT8 mul24, signed INT8)
-//      7: INT8-dense      (Uncompressed 8 bpw INT8 baseline, GEMM only)
+//      0: SRD-raw0-i8     (p & 0x3F3F3F3F, signed INT8 with ^0x80808080)
+//      1: SRD-raw2-i8     ((p>>2) & 0x3F3F3F3F, signed INT8 with ^0x80808080)
+//      2: G12-i8          (Overlap32-G12 mul24, 4 KiB LDS, signed INT8)
+//      3: EXL3-i8         (Hand-tuned EXL3-INT8 mul24, signed INT8)
+//      4: INT8-dense      (Uncompressed 8 bpw INT8 baseline, GEMM only)
 // =========================================================================
 __device__ __forceinline__ uint32_t g12_p3(uint4 w, int i) {
     int pos = 32 + 3 * i;
@@ -1049,7 +1047,7 @@ __device__ __forceinline__ void decode_16w_pair(
     const uint32_t * __restrict__ s_lut,
     v2i &b0, v2i &b1
 ) {
-    if constexpr (MODE <= 3) {
+    if constexpr (MODE <= 1) {
         uint32_t lo_w = sub_half ? w.w : w.y;
         uint32_t hi_w = sub_half ? (w.z >> 16) : w.z;
 
@@ -1072,7 +1070,7 @@ __device__ __forceinline__ void decode_16w_pair(
         uint32_t qB1 = __umul24(sB, mB);
 
         uint32_t dA0, dA1, dB0, dB1;
-        if constexpr (MODE == 0 || MODE == 2) {
+        if constexpr (MODE == 0) {
             dA0 = qA0 & 0x3F3F3F3Fu;
             dA1 = qA1 & 0x3F3F3F3Fu;
             dB0 = qB0 & 0x3F3F3F3Fu;
@@ -1084,17 +1082,13 @@ __device__ __forceinline__ void decode_16w_pair(
             dB1 = (qB1 >> 2) & 0x3F3F3F3Fu;
         }
 
-        uint32_t rA0 = vpA0 + dA0;
-        uint32_t rA1 = vpA1 + dA1;
-        uint32_t rB0 = vpB0 + dB0;
-        uint32_t rB1 = vpB1 + dB1;
-        if constexpr (MODE == 2 || MODE == 3) {
-            rA0 ^= 0x80808080u; rA1 ^= 0x80808080u;
-            rB0 ^= 0x80808080u; rB1 ^= 0x80808080u;
-        }
+        uint32_t rA0 = (vpA0 + dA0) ^ 0x80808080u;
+        uint32_t rA1 = (vpA1 + dA1) ^ 0x80808080u;
+        uint32_t rB0 = (vpB0 + dB0) ^ 0x80808080u;
+        uint32_t rB1 = (vpB1 + dB1) ^ 0x80808080u;
         b0[0] = (int)rA0; b0[1] = (int)rA1;
         b1[0] = (int)rB0; b1[1] = (int)rB1;
-    } else if constexpr (MODE == 4) {
+    } else if constexpr (MODE == 2) {
         const int8_t *tab = reinterpret_cast<const int8_t *>(s_lut);
         uint32_t sA = w.x & 0x3FFFFFu;
         uint32_t sB = w.x >> 10;
@@ -1134,8 +1128,7 @@ __device__ __forceinline__ void decode_16w_pair(
                 uint32_t b3 = udot4_u8(prod, 0x01010101u, 3u);
                 q |= ((b3 >> 2u) << (8 * j));
             }
-            if constexpr (MODE == 6) q ^= 0x80808080u;
-            return q;
+            return q ^ 0x80808080u;
         };
         b0[0] = (int)exl3_4(lo0, hi0, 0);
         b0[1] = (int)exl3_4(lo0, hi0, 16);
@@ -1156,10 +1149,10 @@ __global__ void proxy_opt(
     int nb, int reps
 ) {
     __shared__ uint32_t s_lut[4096];
-    if constexpr (MODE <= 3) {
+    if constexpr (MODE <= 1) {
         for (int i = threadIdx.x; i < 4096; i += blockDim.x) s_lut[i] = glut[i];
         __syncthreads();
-    } else if constexpr (MODE == 4) {
+    } else if constexpr (MODE == 2) {
         for (int i = threadIdx.x; i < 1024; i += blockDim.x) s_lut[i] = glut[i];
         __syncthreads();
     }
@@ -1191,15 +1184,14 @@ __global__ void wmma_gemm_opt(
     const int8_t * __restrict__ A,
     const uint4 * __restrict__ W_blocks,
     const uint32_t * __restrict__ glut,
-    const int * __restrict__ row_sum_A,
     int * __restrict__ C,
     int M, int N, int K
 ) {
     __shared__ uint32_t s_lut[4096];
-    if constexpr (MODE <= 3) {
+    if constexpr (MODE <= 1) {
         for (int i = threadIdx.x; i < 4096; i += blockDim.x) s_lut[i] = glut[i];
         __syncthreads();
-    } else if constexpr (MODE == 4) {
+    } else if constexpr (MODE == 2) {
         for (int i = threadIdx.x; i < 1024; i += blockDim.x) s_lut[i] = glut[i];
         __syncthreads();
     }
@@ -1222,12 +1214,11 @@ __global__ void wmma_gemm_opt(
 
     int K32 = K >> 5;
     const uint4 *w_tile = W_blocks + (size_t)n_tile * K32 * 16;
-    constexpr bool B_SIGNED = (MODE == 2 || MODE == 3 || MODE == 4 || MODE == 6 || MODE == 7);
 
     for (int k32 = 0; k32 < K32; ++k32) {
         int k_base = k32 << 5;
         v2i b0, b1;
-        if constexpr (MODE == 7) {
+        if constexpr (MODE == 4) {
             const int8_t *wp = reinterpret_cast<const int8_t *>(W_blocks)
                              + ((size_t)n_tile * K32 + k32) * 16 * 32 + col_in_tile * 32;
             const int *wp0 = reinterpret_cast<const int *>(wp + sub_half * 8);
@@ -1244,14 +1235,14 @@ __global__ void wmma_gemm_opt(
             int row = m_block + mt * 16 + col_in_tile;
             const int *ap0 = reinterpret_cast<const int *>(A + (size_t)row * K + k_base + sub_half * 8);
             v2i a0 = {ap0[0], ap0[1]};
-            acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, B_SIGNED, b0, acc[mt], false);
+            acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, acc[mt], false);
         }
         #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             int row = m_block + mt * 16 + col_in_tile;
             const int *ap1 = reinterpret_cast<const int *>(A + (size_t)row * K + k_base + 16 + sub_half * 8);
             v2i a1 = {ap1[0], ap1[1]};
-            acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, B_SIGNED, b1, acc[mt], false);
+            acc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, acc[mt], false);
         }
     }
 
@@ -1261,11 +1252,7 @@ __global__ void wmma_gemm_opt(
         int col = n_base + col_in_tile;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            int val = acc[mt][i];
-            if constexpr (!B_SIGNED) {
-                val -= 128 * row_sum_A[row0 + i];
-            }
-            C[(size_t)(row0 + i) * N + col] = val;
+            C[(size_t)(row0 + i) * N + col] = acc[mt][i];
         }
     }
 }
@@ -1365,28 +1352,22 @@ int srd_proxy_launch(int mode, const void *pay, const void *glut, const void *ac
     else if (mode == 1) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<1>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
     else if (mode == 2) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<2>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
     else if (mode == 3) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<3>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
-    else if (mode == 4) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<4>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
-    else if (mode == 5) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<5>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
-    else if (mode == 6) hipLaunchKernelGGL(HIP_KERNEL_NAME(proxy_opt<6>), g, b, 0, 0, (const uint4*)pay, (const uint32_t*)glut, (const uint32_t*)act, (int*)out, nb, reps);
     return (int)hipGetLastError();
 }
 
 int srd_wmma_launch(int mode, int mt, const void *A, const void *W, const void *glut,
-                      const void *rs, void *C, int M, int N, int K) {
+                      void *C, int M, int N, int K) {
     dim3 g((N + 63) / 64, M / (mt * 16)), b(128);
-#define D(MOD, MTT) hipLaunchKernelGGL(HIP_KERNEL_NAME(wmma_gemm_opt<MOD, MTT>), g, b, 0, 0, (const int8_t*)A, (const uint4*)W, (const uint32_t*)glut, (const int*)rs, (int*)C, M, N, K)
+#define D(MOD, MTT) hipLaunchKernelGGL(HIP_KERNEL_NAME(wmma_gemm_opt<MOD, MTT>), g, b, 0, 0, (const int8_t*)A, (const uint4*)W, (const uint32_t*)glut, (int*)C, M, N, K)
     if (mt == 1) {
         if (mode == 0) D(0, 1); else if (mode == 1) D(1, 1); else if (mode == 2) D(2, 1);
-        else if (mode == 3) D(3, 1); else if (mode == 4) D(4, 1); else if (mode == 5) D(5, 1);
-        else if (mode == 6) D(6, 1); else if (mode == 7) D(7, 1);
+        else if (mode == 3) D(3, 1); else if (mode == 4) D(4, 1);
     } else if (mt == 2) {
         if (mode == 0) D(0, 2); else if (mode == 1) D(1, 2); else if (mode == 2) D(2, 2);
-        else if (mode == 3) D(3, 2); else if (mode == 4) D(4, 2); else if (mode == 5) D(5, 2);
-        else if (mode == 6) D(6, 2); else if (mode == 7) D(7, 2);
+        else if (mode == 3) D(3, 2); else if (mode == 4) D(4, 2);
     } else if (mt == 4) {
         if (mode == 0) D(0, 4); else if (mode == 1) D(1, 4); else if (mode == 2) D(2, 4);
-        else if (mode == 3) D(3, 4); else if (mode == 4) D(4, 4); else if (mode == 5) D(5, 4);
-        else if (mode == 6) D(6, 4); else if (mode == 7) D(7, 4);
+        else if (mode == 3) D(3, 4); else if (mode == 4) D(4, 4);
     }
 #undef D
     return (int)hipGetLastError();
