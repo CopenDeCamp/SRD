@@ -63,19 +63,21 @@ extern "C" __global__ void iems_ordered_sum_total64(
 }
 
 extern "C" int iems_ordered_sum_rows64_launch(
-    int device, const double* X, double* OUT, int rows, int width, int threads) {
+    int device, const double* X, double* OUT, int rows, int width, int threads, void* stream) {
   if (int rc = (int)hipSetDevice(device)) return rc;
   if (rows <= 0 || width <= 0) return 1;
   const int block = threads > 0 ? threads : kThreads;
   const long blocks = ((long)rows + block - 1) / block;
-  iems_ordered_sum_rows64<<<(unsigned)blocks, (unsigned)block>>>(X, OUT, rows, width);
+  hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+  iems_ordered_sum_rows64<<<(unsigned)blocks, (unsigned)block, 0, hip_stream>>>(X, OUT, rows, width);
   return (int)hipGetLastError();
 }
 
 extern "C" int iems_ordered_sum_total64_launch(
-    int device, const double* X, double* OUT, long count) {
+    int device, const double* X, double* OUT, long count, void* stream) {
   if (int rc = (int)hipSetDevice(device)) return rc;
   if (count <= 0) return 1;
-  iems_ordered_sum_total64<<<1, 1>>>(X, OUT, count);
+  hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+  iems_ordered_sum_total64<<<1, 1, 0, hip_stream>>>(X, OUT, count);
   return (int)hipGetLastError();
 }

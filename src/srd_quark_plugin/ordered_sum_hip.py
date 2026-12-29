@@ -194,9 +194,9 @@ def _bind(lib: ctypes.CDLL) -> None:
     INT = ctypes.c_int
     PTR = ctypes.c_void_p
     lib.iems_ordered_sum_rows64_launch.restype = INT
-    lib.iems_ordered_sum_rows64_launch.argtypes = [INT, PTR, PTR, INT, INT, INT]
+    lib.iems_ordered_sum_rows64_launch.argtypes = [INT, PTR, PTR, INT, INT, INT, PTR]
     lib.iems_ordered_sum_total64_launch.restype = INT
-    lib.iems_ordered_sum_total64_launch.argtypes = [INT, PTR, PTR, ctypes.c_long]
+    lib.iems_ordered_sum_total64_launch.argtypes = [INT, PTR, PTR, ctypes.c_long, PTR]
 
 
 def _check(rc: int, what: str) -> None:
@@ -228,9 +228,13 @@ def _device_index(device: torch.device) -> int:
 
 
 def ordered_sum_rows64(
-    x: torch.Tensor, *, device: Optional[torch.device] = None
+    x: torch.Tensor, *, device: Optional[torch.device] = None, sync: bool = False
 ) -> torch.Tensor:
-    """Ascending FP64 sum over the last axis ``[..., W] -> [...]`` on GPU."""
+    """Ascending FP64 sum over the last axis ``[..., W] -> [...]`` on GPU.
+
+    Launches on PyTorch's current HIP stream for ``device`` so calls inside
+    non-default streams (e.g. 1F1B pipeline workers) are race-free.
+    """
     device = device or (x.device if x.device.type == "cuda" else torch.device("cuda:0"))
     lib = require(device)
     if not isinstance(x, torch.Tensor) or x.dtype != torch.float64:
@@ -241,18 +245,25 @@ def ordered_sum_rows64(
     flat = x.reshape(-1, width).contiguous().to(device)
     rows = int(flat.shape[0])
     out = torch.empty(rows, dtype=torch.float64, device=device)
+    stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
     _check(
         lib.iems_ordered_sum_rows64_launch(
-            _device_index(device), _ptr(flat), _ptr(out), rows, width, 0
+            _device_index(device), _ptr(flat), _ptr(out), rows, width, 0, stream_ptr
         ),
         "iems_ordered_sum_rows64",
     )
-    torch.cuda.synchronize(device)
+    if sync:
+        torch.cuda.current_stream(device).synchronize()
     return out.reshape(x.shape[:-1])
 
 
-def ordered_sum64(x: torch.Tensor, *, device: Optional[torch.device] = None) -> torch.Tensor:
-    """Ascending FP64 sum of every element in C order on GPU (returns 0-D tensor)."""
+def ordered_sum64(
+    x: torch.Tensor, *, device: Optional[torch.device] = None, sync: bool = False
+) -> torch.Tensor:
+    """Ascending FP64 sum of every element in C order on GPU (returns 0-D tensor).
+
+    Launches on PyTorch's current HIP stream for ``device``.
+    """
     device = device or (x.device if x.device.type == "cuda" else torch.device("cuda:0"))
     lib = require(device)
     if not isinstance(x, torch.Tensor) or x.dtype != torch.float64:
@@ -261,11 +272,13 @@ def ordered_sum64(x: torch.Tensor, *, device: Optional[torch.device] = None) -> 
     if int(flat.numel()) == 0:
         return torch.zeros((), dtype=torch.float64, device=device)
     out = torch.empty(1, dtype=torch.float64, device=device)
+    stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
     _check(
         lib.iems_ordered_sum_total64_launch(
-            _device_index(device), _ptr(flat), _ptr(out), int(flat.numel())
+            _device_index(device), _ptr(flat), _ptr(out), int(flat.numel()), stream_ptr
         ),
         "iems_ordered_sum_total64",
     )
-    torch.cuda.synchronize(device)
+    if sync:
+        torch.cuda.current_stream(device).synchronize()
     return out.reshape(())

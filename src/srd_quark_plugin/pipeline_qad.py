@@ -359,13 +359,26 @@ def chunked_lm_head_kl_backward(
             lp_s = torch.nn.functional.log_softmax(logits.float(), dim=-1)
 
             t_idx = t_idx_all[t0:t1].to(device=dev, dtype=torch.long)
-            t_lp = t_lp_all[t0:t1].to(device=dev, dtype=torch.float32)
-            t_p = torch.exp(t_lp)
-            tail_p = (
-                (1.0 - sum64_rows(t_p.to(dtype=torch.float64)))
-                .clamp_min(0.0)
-                .to(device=dev, dtype=torch.float32)
-            )
+            if t_lp_all.device.type == "cpu":
+                # Compute ordered FP64 tail_p on CPU before H2D copy to avoid GPU stream sync stalls.
+                t_lp_cpu = t_lp_all[t0:t1].to(dtype=torch.float32)
+                t_p_cpu = torch.exp(t_lp_cpu)
+                tail_p_cpu = (
+                    (1.0 - sum64_rows(t_p_cpu.to(dtype=torch.float64)))
+                    .clamp_min(0.0)
+                    .to(dtype=torch.float32)
+                )
+                t_lp = t_lp_cpu.to(device=dev)
+                t_p = t_p_cpu.to(device=dev)
+                tail_p = tail_p_cpu.to(device=dev)
+            else:
+                t_lp = t_lp_all[t0:t1].to(device=dev, dtype=torch.float32)
+                t_p = torch.exp(t_lp)
+                tail_p = (
+                    (1.0 - sum64_rows(t_p.to(dtype=torch.float64)))
+                    .clamp_min(0.0)
+                    .to(device=dev, dtype=torch.float32)
+                )
             pos_tail = tail_p > 1e-7
             tail_lp = torch.log(tail_p.clamp_min(1e-7))
 

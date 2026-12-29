@@ -267,3 +267,44 @@ def test_1f1b_pipeline_gpu_parity() -> None:
         diff = float((p1.grad - p2.grad.cpu()).abs().max().item())
         scale = max(float(p1.grad.abs().max().item()), 1e-6)
         assert diff / scale < 1e-4, f"GPU grad mismatch on {n1}: max_diff={diff}, scale={scale}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm/CUDA GPU required")
+def test_ordered_sum_hip_non_default_stream_no_race() -> None:
+    """Regression: ordered_sum_hip must execute on PyTorch's current non-default HIP stream."""
+    import threading
+    from srd_quark_plugin import ordered_sum_cpu, ordered_sum_hip
+
+    dev = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+    assert ordered_sum_hip.is_available(dev), f"ordered_sum_hip unavailable: {ordered_sum_hip.status()}"
+
+    torch.manual_seed(2026)
+    src_cpu = torch.randn((512, 64), dtype=torch.float32)
+    ref_rows = ordered_sum_cpu.ordered_sum_rows(src_cpu.to(torch.float64))
+    ref_tot = ordered_sum_cpu.ordered_sum(src_cpu.to(torch.float64))
+
+    errs: List[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            torch.cuda.set_device(dev)
+            s = torch.cuda.Stream(device=dev)
+            a = torch.randn((2048, 2048), device=dev, dtype=torch.bfloat16)
+            b = torch.randn((2048, 2048), device=dev, dtype=torch.bfloat16)
+            for _ in range(15):
+                with torch.cuda.stream(s):
+                    _ = a @ b
+                    x_gpu = src_cpu.to(device=dev, dtype=torch.float64)
+                    out_rows = ordered_sum_hip.ordered_sum_rows64(x_gpu, device=dev)
+                    out_tot = ordered_sum_hip.ordered_sum64(x_gpu, device=dev)
+                s.synchronize()
+                assert torch.equal(out_rows.cpu(), ref_rows), "Non-default stream row sum race detected"
+                assert float(out_tot.item()) == ref_tot, "Non-default stream total sum race detected"
+        except BaseException as exc:
+            errs.append(exc)
+
+    th = threading.Thread(target=_worker)
+    th.start()
+    th.join()
+    if errs:
+        raise errs[0]
