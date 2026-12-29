@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`Raw-INT4`** *(主力 W4A4)* | **生 signed `i4` `[-8, +7]` 直接格納**（`4.000 bpw`, `per-ch` FP16 スケール） | **W4A4** (`iu4`) | **4%（パレート最適点）** | **4.169 bpw** (`4.171`) | **1.92×** *(復号 0・LDS 0 B)* | **主力（v2.4 採用）**：中盤〜後半 MLP（最良 95 mods = 50.2%）。STE 再量子化ギャップ **`0.000`** |
 | **`SRD-4b`** *(主力保護層)* | 4.000 bpw SRD → `i8`（256 段階 VQ、詳細は [srd_spec.md](./srd_spec.md)） | **W8A8** (`iu8`) | 2%（ボトルネック 4%）/ 先頭・高感度 15%（25%） | 4.08〜4.17 bpw *(25% 層 5.00 bpw)* | **1.00×** | **保護層（実装済）**：先頭・前半高感度・末尾・Attention 全体・地雷 `down_proj` |
-| **`SRD-3b`** *(Decode 特化オプション)* | 3.000 bpw SRD → **`i8`（`W3A8` 推奨）** ※`i4` W4A4 併用非推奨 | **W3A8** (`iu8`) | 6〜8%（ボトルネック 10%） | 3.30〜3.40 bpw | 1.00× *(Decode 帯域 +22%)* | **オプション**：3-bit 重みと `A4` の併用は二重劣化するため、3-bit VQ 時は活性化 `A8` を必須とする |
+| **`SRD-3b` (`i8`)** *(Decode 統一 3 帯域)* | **3.000 bpw SRD → `i8`**（`Tp_3b[256]` = 1 KiB LDS, `192 B` SoA）＋ **1 層内 3 帯域**（`1〜2% Dense` + `10〜15% SRD-4b` + `84〜88% SRD-3b`） | **W3A8 / W4A8** (`iu8` 1 launch) | 層内 `1〜2%` Dense + `10〜15%` 4b | **3.20 bpw** *(同容量 2 帯比 MSE `-6〜26%`)* | 1.00× *(Decode 帯域 `+22〜32%`)* | **実装済（[`srd3b_i8.py`](../../src/srd_quark_plugin/srd3b_i8.py) / [`srd3b_i8.hip`](../../src/srd_quark_plugin/kernels/srd3b_i8.hip)）**：`A8` 統一 `iu8` 経路。`3b × A4` 併用は非推奨 |
 | **`SRD-2.5b`** | 2.500 bpw SRD → `i4` | W4A4 (`iu4`) | 12% 検証済 | 3.16 bpw | 1.79× | **凍結（PoC 不採用）**：Draft / 超低ビット QAT 実験候補のみ |
 
 > **v2.4 役割分担原則**：
@@ -38,39 +38,27 @@
 
 ---
 
-## 3. オプションティア：`SRD-3b`（3.000 payload bpw）仕様
+## 3. Decode 特化・統一 `iu8` ティア：`SRD-3b → i8`（3.000 bpw）＋ 1 層内 3 帯域仕様
 
-> **運用制約**：実測で `W3 × A4` 二重劣化が確定したため、`SRD-3b` は **`W3A8`（`A8` / `iu8` WMMA・6-bit ディザ `i8` 復元）** を原則とする。以下は `src/srd_quark_plugin/kernels/srd3b.hip` に実装済みの 3-bit ペイロード配置・`i4` 復号・厳密エンコーダ仕様である。
+> **運用原則**：実測で `W3 × A4` 二重劣化が確定したため、`SRD-3b` は **`W3A8`（`iu8` WMMA・6-bit ディザ `i8` 復元）** を本命とし、同一層の出力行 $N$ 内で **`Dense INT8`（1〜2%）＋ `SRD-4b`（10〜15%）＋ `SRD-3b → i8`（84〜88%）** を 1 launch で融合実行する。
 
-### 3.1 ペイロードレイアウトと SoA タイル配置（32 重み = 96 bit = 12 B）
+### 3.1 `SRD-3b → i8` 12 B ペイロード配置と `192 B` SoA タイル（[`srd3b_i8.hip`](../../src/srd_quark_plugin/kernels/srd3b_i8.hip)）
 
-- **共通 32-bit split-seed `w[0] = U`**（`SRD-4b` と完全共通）：
-  - `s_a = U & 0x3FFFFF`（前半 16 重み `k = 0..15`）、`s_b = U >> 10`（後半 16 重み `k = 16..31`）
-  - 固定 24-bit 奇数乗数：`M0 = {0x9E3779u, 0x85EBCDu, 0xC2B2AFu, 0x6B43A9u}`（`per8` ディザでは `M0[0]`, `M0[1]` のみ使用）
-- **`iu4`（`K=32`）向け連続バイト境界配置 `p[0..7]`（各レーン片側 half-seed のみ参照）**：
-  - `w[1]`（`sub_half = 0`, `k = 0..15`）：`p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)`（`s_a` のみ）
-  - `w[2]`（`sub_half = 1`, `k = 16..31`）：`p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24)`（`s_b` のみ）
-- **GPU タイル配置（16 行 × 32 列 = `192 B`）**：SoA `48 × uint32`（`[0..15]=w0[r]`, `[16..31]=w1[r]`, `[32..47]=w2[r]`）。Wave32 各レーンは `u32 × 2` ロードでコアレスド取得。
+- **ペイロード（32 重み = 96 bit = `3 × uint32 = 12 B`、厳密 `3.000 bpw`）**：
+  - `w0 = U`：`SRD-4b` と完全共通の 32-bit split-seed（`sA = U & 0x3FFFFF`, `sB = U >> 10`）
+  - `w1`（`sub_half = 0`、lanes `0..15`, `k = 0..7, 16..23`）：`p0 | (p1 << 8) | (p4 << 16) | (p5 << 24)`
+  - `w2`（`sub_half = 1`、lanes `16..31`, `k = 8..15, 24..31`）：`p2 | (p3 << 8) | (p6 << 16) | (p7 << 24)`
+- **SoA タイル（`16 × 32 = 192 B = 48 × uint32`）**：`[0..15] = w0[r]`（`64 B` ブロードキャスト）、`[16..47] = [w1[r], w2[r]]`（`128 B` を 32 レーンが一括コアレスド読込：`2 × global_load_b32`、レーンシャッフル 0、12-bit 跨ぎ展開 0）。
+- **コードブック `Tp_3b[256]`（`1 KiB` LDS）と 6-bit 無桁上がり復号**：
+  - `SRD-4b` と完全共通の安全域 `[-95, +95]`＋`PACK_BIAS = 97`・6-bit ディザ（`raw0`: `scale=float16(0.035), sp=0.85` / `raw2`: `0.036, 0.84`）。復号式は `(s_tp3b[p] + d) ^ 0x80808080u`（$N(0,1)$ 机上 **`17.15〜17.24 dB`**、Shannon 3 bpw 上限 `18.06 dB` まで残り `0.82 dB`）。
+- **1 Launch 統一 3 帯域 `iu8` WMMA GEMM（`srd_3band_iu8_wmma_gemm`）**：
+  - 出力行を重い帯から **`[0..N_dense)`（Dense INT8）→ `[N_dense..N_dense+N_4b)`（SRD-4b）→ `[N_dense+N_4b..N)`（SRD-3b → i8）** の順に配置（各帯幅は `had_n * dense_shards` 倍数）。
+  - CTA 単位で該当帯のコードブックのみ条件ロード（最大 `17 KiB` LDS = `16 KiB + 1 KiB`）、Wave 単位で K ループ前に 1 回分岐（ループ内分岐ゼロ）。
+  - `gfx1201` コンパイル実測：`MT=1` **`VGPR=51`**, `MT=2` **`VGPR=46`**, `MT=4` **`VGPR=74`**, `LDS=17,408 B`, **`SPILL=0 B`**（純粋 `SRD-3b → i8` は `MT=2 VGPR=45, LDS=1,024 B, SPILL=0 B`）。
 
-### 3.2 ニブル・ゼロキャリー SWAR 復号（`per8 d_u2` + `^ 0x88888888u` `signed i4` 化）
+### 3.2 *(レガシー／参考)* `SRD-3b → i4`（[`srd3b.hip`](../../src/srd_quark_plugin/kernels/srd3b.hip)）
 
-- **コードブック `T_nibble[256]`**：各要素 $t \in [0, 12]$（4 要素 = 16 bit = `uint16_t`、量子化中心 `+6.5` バイアス）、サイズ **`512 B` LDS**。既定パラメータ `scale_init ≈ 0.44`, `sp ≈ 0.90`, 2-bit ディザ `d_u2 ∈ [0, 3]`（`MASK = 0x33333333u`, `shift = 2`）。
-- **復元値**：$i_4 = (t + d) - 8 = (t - 6.5) + (d - 1.5) \in [-8, +7]$（`signed B` 直結・`row_sum_A` 完全不要、復号コスト `~1.000 inst/w`）：
-
-```cpp
-uint32_t s = sub_half ? (U >> 10) : (U & 0x3FFFFFu);
-uint32_t d_lo8 = (__umul24(s, M0[0]) >> 2) & 0x33333333u;
-uint32_t d_hi8 = (__umul24(s, M0[1]) >> 2) & 0x33333333u;
-uint32_t t_lo8 = (uint32_t(T_nibble[p1]) << 16) | uint32_t(T_nibble[p0]);
-uint32_t t_hi8 = (uint32_t(T_nibble[p3]) << 16) | uint32_t(T_nibble[p2]);
-uint32_t i4_lo8 = (t_lo8 + d_lo8) ^ 0x88888888u;  // signed i4 [-8, +7]
-uint32_t i4_hi8 = (t_hi8 + d_hi8) ^ 0x88888888u;
-```
-
-### 3.3 オフライン厳密決定論的エンコーダ（`s_cost[4][256]` 4 KiB LDS・近似ロス `0.00%`）
-
-- 2-bit 4D ディザはグループあたり $4^4 = 256$ 通りのため LUT 近似を廃止し、ブロック先頭で 1,024 スレッド並列に `s_cost[4][256]`（`4 KiB` LDS、`col_weights_32` 対角 Hessian 重み対応）を厳密事前計算する（[`src/srd_quark_plugin/kernels/srd3b.hip`](../../src/srd_quark_plugin/kernels/srd3b.hip) `srd3b_encode_exact_kernel`、`VGPR=30/34, LDS=29.5 KiB, SPILL=0 B`）。
-- プリセットは **`quality`**（`G_lim=4096`）と **`balanced`**（`G_lim=2048`）の 2 構成（`fast` 廃止、再実行差分 0）。
+- `T_nibble[256]`（`512 B` LDS）＋ 2-bit ディザ `0x33333333u` ＋ `^ 0x88888888u` による `iu4` 経路（$N(0,1)$ `16.76 dB`）。`W3 × A4` 二重劣化により主力 W4A4 は §2 の `Raw-INT4` へ移行済み。
 
 ---
 
