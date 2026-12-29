@@ -1,11 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "srd-quark-plugin"
 version = "0.1.0"
 description = "SRD (Seeded Residual Dither) weight quantisation plugin for AMD Quark"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
   "torch",

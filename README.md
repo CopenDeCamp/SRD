@@ -162,3 +162,7 @@ HIP_VISIBLE_DEVICES=0,1 PYTHONPATH=src:research python -m pytest -p no:cacheprov
 - [x] EXL3-INT8（`mul24`）対照実装移植と SRD との量子化誤差統計比較基盤（`research/exl3_int8/`, `scripts/compare_srd_vs_exl3.py`）
 - [ ] 実 LLM 重み（Qwen3 等）での KLD / PPL 評価と `s_in` / `per_channel` / `per_128` 精度比較
 - [ ] 本番融合 WMMA GEMM カーネル（`A` の LDS ダブルバッファリング＋per-channel / per-block epilogue 融合）
+
+## ライセンス
+
+本プロジェクトは [Apache License 2.0](LICENSE) の下で公開されています。
