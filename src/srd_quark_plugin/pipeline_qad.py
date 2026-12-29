@@ -22,7 +22,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from .numeric import sum64
+from .numeric import sum64, sum64_rows
 
 __all__ = [
     "PipelineStageSpec",
@@ -350,10 +350,7 @@ def chunked_lm_head_kl_backward(
     for bi in range(B):
         t_entry = t_entries[bi]
         t_idx_all = t_entry["top_idx"]
-        t_p_all = t_entry["top_p"]
         t_lp_all = t_entry["top_lp"]
-        tail_p_all = t_entry["tail_p"]
-        tail_lp_all = t_entry["tail_lp"]
 
         for t0 in range(int(skip_first_pos), T, int(token_chunk_size)):
             t1 = min(T, t0 + int(token_chunk_size))
@@ -362,15 +359,21 @@ def chunked_lm_head_kl_backward(
             lp_s = torch.nn.functional.log_softmax(logits.float(), dim=-1)
 
             t_idx = t_idx_all[t0:t1].to(device=dev, dtype=torch.long)
-            t_p = t_p_all[t0:t1].to(device=dev, dtype=torch.float32)
             t_lp = t_lp_all[t0:t1].to(device=dev, dtype=torch.float32)
-            tail_p = tail_p_all[t0:t1].to(device=dev, dtype=torch.float32)
-            tail_lp = tail_lp_all[t0:t1].to(device=dev, dtype=torch.float32)
+            t_p = torch.exp(t_lp)
+            tail_p = (
+                (1.0 - sum64_rows(t_p.to(dtype=torch.float64)))
+                .clamp_min(0.0)
+                .to(device=dev, dtype=torch.float32)
+            )
+            pos_tail = tail_p > 1e-7
+            tail_lp = torch.log(tail_p.clamp_min(1e-7))
 
             lp_s_top = lp_s.gather(-1, t_idx)
             p_s_top_sum = torch.exp(lp_s_top).sum(dim=-1).clamp(max=1.0 - 1e-6)
             lp_s_tail = torch.log1p(-p_s_top_sum)
-            kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_p * (tail_lp - lp_s_tail)
+            tail_kl = torch.where(pos_tail, tail_p * (tail_lp - lp_s_tail), torch.zeros_like(tail_p))
+            kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_kl
 
             chunk_loss = (kl_tok.sum() / denom) * float(grad_scale)
             total_loss_val += float(chunk_loss.detach().item())

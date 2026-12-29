@@ -117,8 +117,14 @@ def init_raw_i4_ldlq_state(
     dense_shards = 2 if ("gate_proj" in mod_name or "up_proj" in mod_name) else 1
 
     W_f32 = W_orig.detach().to(device=dev, dtype=torch.float32)
-    mu_d = torch.from_numpy(stats.mu.astype(np.float32)).to(device=dev)
-    mean_bias = (W_f32 @ mu_d).cpu().numpy().copy()
+    mu_d = torch.from_numpy(stats.mu.astype(np.float32)).to(device=dev, dtype=torch.float64)
+    mean_bias = (
+        sum64_rows(W_f32.to(dtype=torch.float64) * mu_d.unsqueeze(0))
+        .to(dtype=torch.float32)
+        .cpu()
+        .numpy()
+        .copy()
+    )
     del mu_d
 
     d_eff_d = torch.from_numpy(stats.d_eff.astype(np.float32)).to(device=dev)
@@ -127,7 +133,7 @@ def init_raw_i4_ldlq_state(
 
     H_w = stats.H_I_whitened.to(device=dev, dtype=torch.float32)
     WH = W_pre @ H_w
-    row_sens = (WH * W_pre).sum(dim=1).clamp_min(0.0).cpu().to(dtype=torch.float64)
+    row_sens = sum64_rows((WH * W_pre).to(dtype=torch.float64)).clamp_min(0.0).cpu()
     del WH, H_w
 
     plan_a = build_plan_a_n_bands(
@@ -170,7 +176,9 @@ def init_raw_i4_ldlq_state(
     for ratio in (0.65, 0.72, 0.78, 0.84, 0.90, 0.96, 1.00):
         s_cand = (row_amax * ratio / 7.5).clamp_min(1e-7).to(dtype=torch.float16).to(dtype=torch.float32)
         q_cand = torch.round(W_rot / s_cand.unsqueeze(1)).clamp(-8.0, 7.0)
-        err = ((W_rot - q_cand * s_cand.unsqueeze(1)) ** 2).sum(dim=1)
+        err = sum64_rows(((W_rot - q_cand * s_cand.unsqueeze(1)) ** 2).to(dtype=torch.float64)).to(
+            device=dev, dtype=torch.float32
+        )
         better = err < best_err
         best_err = torch.where(better, err, best_err)
         best_s = torch.where(better, s_cand, best_s)
@@ -199,8 +207,8 @@ def init_raw_i4_ldlq_state(
     del E_raw
 
     diff = W_rot - W_hat_rot
-    sig_e = float(((W_rot @ H_rot_d) * W_rot).sum().item())
-    err_e = float(((diff @ H_rot_d) * diff).sum().item())
+    sig_e = sum64(sum64_rows(((W_rot @ H_rot_d) * W_rot).to(dtype=torch.float64)))
+    err_e = sum64(sum64_rows(((diff @ H_rot_d) * diff).to(dtype=torch.float64)))
     h_sqnr = 10.0 * math.log10(max(sig_e, 1e-30) / max(err_e, 1e-30))
     del diff, W_rot, W_hat_rot
 
@@ -235,11 +243,13 @@ def init_raw_i4_ldlq_state(
 
 
 class _QuantLinearSTEFn(torch.autograd.Function):
-    """Memory-minimal fused STE weight quantizer + BF16 linear.
+    """Memory-minimal fused LSQ/STE weight quantizer + BF16 linear + per-row output scale.
 
-    Does NOT save quantized weight [R, K] or bool mask [R, K] across autograd;
-    recomputes them in small row chunks during backward (~150 MB peak scratch
-    instead of ~2.5 GiB across 3 MLP projections).
+    Computes ``y_f32 = F.linear(x_bf16, round(clamp(w / s, qmin, qmax)).to(bf16)).float() * s^T``
+    without saving quantized weight ``[R, K]`` or bool mask ``[R, K]`` across autograd
+    (recomputing them in small row chunks during backward), and propagates exact LSQ/STE
+    gradients to ``x``, ``w``, AND ``scale_col`` (including the inner ``-w / s^2``
+    cancellation so unclipped weights contribute ``q - w / s in [-0.5, +0.5]``).
     """
 
     @staticmethod
@@ -260,46 +270,58 @@ class _QuantLinearSTEFn(torch.autograd.Function):
             u.clamp_(qmin, qmax).round_()
             q_bf16[r0:r1].copy_(u.to(dtype=torch.bfloat16))
             del u
-        y_bf16 = F.linear(x_bf16, q_bf16)
+        raw_f32 = F.linear(x_bf16, q_bf16).to(dtype=torch.float32)
         del q_bf16
+        y_f32 = raw_f32 * scale_col.reshape(1, R)
+        del raw_f32
         ctx.save_for_backward(x_bf16, w_bf16, scale_col.detach())
         ctx.qmin = float(qmin)
         ctx.qmax = float(qmax)
         ctx.chunk_r = chunk_r
-        return y_bf16
+        return y_f32
 
     @staticmethod
-    def backward(ctx, grad_y_bf16: torch.Tensor):
+    def backward(ctx, grad_y_f32: torch.Tensor):
         x_bf16, w_bf16, scale_col = ctx.saved_tensors
         qmin, qmax, chunk_r = ctx.qmin, ctx.qmax, ctx.chunk_r
         R = int(w_bf16.shape[0])
         need_x = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[1]
-        gy = grad_y_bf16.to(dtype=torch.bfloat16)
+        need_s = ctx.needs_input_grad[2]
+        gy_f32 = grad_y_f32.to(dtype=torch.float32)
 
         grad_x_f32 = torch.zeros(x_bf16.shape, dtype=torch.float32, device=x_bf16.device) if need_x else None
         grad_w = torch.empty_like(w_bf16) if need_w else None
+        grad_s = torch.empty_like(scale_col, dtype=torch.float32) if need_s else None
 
         for r0 in range(0, R, chunk_r):
             r1 = min(r0 + chunk_r, R)
             s_c = scale_col[r0:r1]
             u_c = w_bf16[r0:r1].float().div_(s_c)
             in_range_c = (u_c >= qmin) & (u_c <= qmax)
-            gy_c = gy[:, r0:r1]
+            q_c = u_c.clamp(qmin, qmax).round_()
+            gy_c_f32 = gy_f32[:, r0:r1]
+
             if need_x and grad_x_f32 is not None:
-                q_c = u_c.clamp_(qmin, qmax).round_().to(dtype=torch.bfloat16)
-                grad_x_f32.add_(torch.matmul(gy_c, q_c))
-                del q_c
-            del u_c
-            if need_w and grad_w is not None:
-                gq_c = torch.matmul(gy_c.t(), x_bf16).float()
-                gq_c.div_(s_c).mul_(in_range_c)
-                grad_w[r0:r1].copy_(gq_c.to(dtype=torch.bfloat16))
-                del gq_c
-            del in_range_c
+                gy_scaled_bf16 = (gy_c_f32 * s_c.reshape(1, -1)).to(dtype=torch.bfloat16)
+                grad_x_f32.add_(torch.matmul(gy_scaled_bf16, q_c.to(dtype=torch.bfloat16)))
+                del gy_scaled_bf16
+
+            if (need_w and grad_w is not None) or (need_s and grad_s is not None):
+                gw_hat_c = torch.matmul(gy_c_f32.to(dtype=torch.bfloat16).t(), x_bf16).float()
+                if need_s and grad_s is not None:
+                    ds_factor = torch.where(in_range_c, q_c - u_c, q_c)
+                    grad_s[r0:r1] = (gw_hat_c * ds_factor).sum(dim=1, keepdim=True)
+                    del ds_factor
+                if need_w and grad_w is not None:
+                    gw_hat_c.mul_(in_range_c)
+                    grad_w[r0:r1].copy_(gw_hat_c.to(dtype=torch.bfloat16))
+                del gw_hat_c
+
+            del u_c, q_c, in_range_c
 
         grad_x = grad_x_f32.to(dtype=x_bf16.dtype) if grad_x_f32 is not None else None
-        return grad_x, grad_w, None, None, None
+        return grad_x, grad_w, grad_s, None, None
 
 
 class RawInt4FullSTELinear(nn.Module):
@@ -411,7 +433,7 @@ class RawInt4FullSTELinear(nn.Module):
         x_w = (x2d - self.mu.unsqueeze(0)) * eff_su.unsqueeze(0)
         x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128)
 
-        amax = x_rot.detach().abs().amax(dim=-1, keepdim=True)
+        amax = x_rot.abs().amax(dim=-1, keepdim=True)
         clip_a4 = self.clip_ratio_a4()
         s4 = (amax * clip_a4).clamp_min(1e-8) / 7.0
         u4 = torch.clamp(x_rot / s4, -7.0, 7.0)
@@ -437,12 +459,10 @@ class RawInt4FullSTELinear(nn.Module):
             if D > 0 and a8_hat is not None and eff_den_s is not None:
                 w_d = self.W_rot[r0 : r0 + D]
                 sd = eff_den_s[s].unsqueeze(1)  # [D, 1]
-                raw_d = _QuantLinearSTEFn.apply(a8_hat, w_d, sd, -127.0, 127.0).to(dtype=torch.float32)
-                shard_outs.append(raw_d * eff_den_s[s].unsqueeze(0))
+                shard_outs.append(_QuantLinearSTEFn.apply(a8_hat, w_d, sd, -127.0, 127.0))
             w_r = self.W_rot[r0 + D : r0 + self.shard_n]
             sr = eff_i4_s[s].unsqueeze(1)  # [R, 1]
-            raw_r = _QuantLinearSTEFn.apply(a4_hat, w_r, sr, -8.0, 7.0).to(dtype=torch.float32)
-            shard_outs.append(raw_r * eff_i4_s[s].unsqueeze(0))
+            shard_outs.append(_QuantLinearSTEFn.apply(a4_hat, w_r, sr, -8.0, 7.0))
 
         y_rot = torch.cat(shard_outs, dim=1)
         eff_sv = self.effective_sv()
@@ -534,23 +554,31 @@ def self_test_raw_i4_ste_zero_requant_gap() -> None:
     assert mod.i4_scale_delta.grad is not None
     assert mod.clip_logit.grad is not None
 
-    # Verify _QuantLinearSTEFn matches naive autograd STE on random BF16 tensors
+    # Verify _QuantLinearSTEFn matches naive autograd LSQ/STE on x, w, AND scale_col!
     xa = torch.randn((16, 256), device=dev, dtype=torch.bfloat16, requires_grad=True)
     wa = torch.randn((96, 256), device=dev, dtype=torch.bfloat16, requires_grad=True)
-    sc = (wa.detach().float().abs().amax(dim=1, keepdim=True) / 7.5).clamp_min(1e-5)
-    ya = _QuantLinearSTEFn.apply(xa, wa, sc, -8.0, 7.0)
-    ya.float().pow(2).mean().backward()
+    sc_init = (wa.detach().float().abs().amax(dim=1, keepdim=True) * 0.80 / 7.5).clamp_min(1e-5)
+    sa = sc_init.clone().requires_grad_(True)
+    target_a = torch.randn((16, 96), device=dev, dtype=torch.float32)
+    ya = _QuantLinearSTEFn.apply(xa, wa, sa, -8.0, 7.0)
+    ((ya - target_a) ** 2).mean().backward()
 
     xb = xa.detach().clone().requires_grad_(True)
     wb = wa.detach().clone().requires_grad_(True)
-    ub = wb.float() / sc
-    qb = (ub.clamp(-8.0, 7.0) + (torch.round(ub.clamp(-8.0, 7.0)) - ub.clamp(-8.0, 7.0)).detach()).to(torch.bfloat16)
-    yb = F.linear(xb, qb)
-    yb.float().pow(2).mean().backward()
+    sb = sc_init.clone().requires_grad_(True)
+    ub = wb.float() / sb
+    ub_c = ub.clamp(-8.0, 7.0)
+    qb = (ub_c + (torch.round(ub_c) - ub_c).detach()).to(torch.bfloat16)
+    yb = F.linear(xb, qb).float() * sb.reshape(1, 96)
+    ((yb - target_a) ** 2).mean().backward()
     err_y = float((ya - yb).float().abs().max().item())
     err_gx = float((xa.grad - xb.grad).float().norm().item() / xb.grad.float().norm().clamp_min(1e-8).item())
     err_gw = float((wa.grad - wb.grad).float().norm().item() / wb.grad.float().norm().clamp_min(1e-8).item())
-    assert err_y == 0.0 and err_gx < 1e-2 and err_gw < 1e-2, f"STE parity fail: y={err_y}, gx={err_gx}, gw={err_gw}"
+    err_gs = float((sa.grad - sb.grad).float().norm().item() / sb.grad.float().norm().clamp_min(1e-8).item())
+    cos_gs = float(F.cosine_similarity(sa.grad.flatten().unsqueeze(0), sb.grad.flatten().unsqueeze(0)).item())
+    assert err_y == 0.0 and err_gx < 1e-2 and err_gw < 1e-2 and err_gs < 2e-2 and cos_gs > 0.999, (
+        f"STE parity fail: y={err_y}, gx={err_gx}, gw={err_gw}, gs={err_gs}, cos_gs={cos_gs}"
+    )
 
     # Verify FP16 production rounding gap is near-zero
     with torch.no_grad():
@@ -789,7 +817,7 @@ def main() -> None:
     parser.add_argument("--lm-chunk", type=int, default=512, help="Token chunk size for lm_head KL backward")
     parser.add_argument("--dense-frac", type=float, default=0.04, help="Dense INT8 fraction on 95 Raw-INT4 mods (default 0.04)")
     parser.add_argument("--optimizer", choices=("auto", "adamw8bit", "adafactor"), default="auto")
-    parser.add_argument("--lr-weight", type=float, default=3.0e-5, help="Peak LR for 95 full W_rot params")
+    parser.add_argument("--lr-weight", type=float, default=5.0e-6, help="Peak LR for 95 full W_rot params (~0.23% of i4_scale bin)")
     parser.add_argument("--eval-every", type=int, default=16, help="Evaluate & checkpoint every N opt steps")
     parser.add_argument("--save-final-payload", action="store_true", help="Save final packed INT4 payload checkpoint (~6.5 GB)")
     args = parser.parse_args()
@@ -1151,14 +1179,14 @@ def main() -> None:
 
     param_groups = [
         {"params": p_w_rot,     "lr": args.lr_weight, "weight_decay": 0.0},
-        {"params": p_i4_scl,    "lr": 5.0e-4,         "weight_decay": 0.0},
-        {"params": p_den_scl,   "lr": 3.0e-4,         "weight_decay": 0.0},
-        {"params": p_i4_rot,    "lr": 3.0e-4,         "weight_decay": 0.0},
-        {"params": p_i4_bias,   "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": p_i4_clip,   "lr": 2.0e-3,         "weight_decay": 0.0},
-        {"params": p_4b_sv,     "lr": 2.0e-4,         "weight_decay": 0.0},
-        {"params": p_4b_bias,   "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": norm_params, "lr": 1.0e-4,         "weight_decay": 0.0},
+        {"params": p_i4_scl,    "lr": 1.0e-4,         "weight_decay": 0.0},
+        {"params": p_den_scl,   "lr": 1.0e-4,         "weight_decay": 0.0},
+        {"params": p_i4_rot,    "lr": 1.0e-4,         "weight_decay": 0.0},
+        {"params": p_i4_bias,   "lr": 5.0e-5,         "weight_decay": 0.0},
+        {"params": p_i4_clip,   "lr": 1.0e-3,         "weight_decay": 0.0},
+        {"params": p_4b_sv,     "lr": 1.0e-4,         "weight_decay": 0.0},
+        {"params": p_4b_bias,   "lr": 5.0e-5,         "weight_decay": 0.0},
+        {"params": norm_params, "lr": 5.0e-5,         "weight_decay": 0.0},
     ]
     all_trainable = [p for g in param_groups for p in g["params"]]
     n_train_params = sum(p.numel() for p in all_trainable)
@@ -1181,7 +1209,7 @@ def main() -> None:
     else:
         opt = MemoryEfficientAdafactor(param_groups, stochastic_rounding=True)
 
-    warmup_steps = min(6, max(2, total_opt_steps // 12))
+    warmup_steps = min(10, max(4, total_opt_steps // 6))
 
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:

@@ -650,8 +650,72 @@ def _sequence_chunked_full_kl_loss(
     return total_kl / float(T)
 
 
+class _LogitPostprocessHead(nn.Module):
+    """Wraps ``lm_head`` with model-configured ``output_multiplier`` and ``final_logit_softcapping``."""
+
+    def __init__(
+        self,
+        base_head: nn.Module,
+        *,
+        output_multiplier: Optional[float] = None,
+        final_logit_softcapping: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        self.base_head = base_head
+        self.output_multiplier = (
+            float(output_multiplier)
+            if (output_multiplier is not None and float(output_multiplier) != 1.0)
+            else None
+        )
+        self.final_logit_softcapping = (
+            float(final_logit_softcapping)
+            if (final_logit_softcapping is not None and float(final_logit_softcapping) > 0.0)
+            else None
+        )
+
+    @property
+    def weight(self) -> Optional[torch.Tensor]:
+        w = getattr(self.base_head, "weight", None)
+        return w if isinstance(w, torch.Tensor) else None
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        logits = self.base_head(hidden_states)
+        if self.output_multiplier is not None:
+            logits = logits * self.output_multiplier
+        if self.final_logit_softcapping is not None:
+            cap = self.final_logit_softcapping
+            logits = torch.tanh(logits / cap) * cap
+        return logits
+
+
+def _extract_logit_postprocess_params(model: nn.Module) -> Tuple[Optional[float], Optional[float]]:
+    """Discover ``(output_multiplier, final_logit_softcapping)`` from ``model`` or ``model.config``."""
+    cfg = getattr(model, "config", None)
+    tcfg = getattr(cfg, "text_config", None) if cfg is not None else None
+
+    out_mult: Optional[float] = None
+    softcap: Optional[float] = None
+    for obj in (cfg, tcfg, model):
+        if obj is None:
+            continue
+        if out_mult is None:
+            val = getattr(obj, "output_multiplier", None)
+            if isinstance(val, (int, float)):
+                out_mult = float(val)
+        if softcap is None:
+            val = getattr(obj, "final_logit_softcapping", None)
+            if isinstance(val, (int, float)):
+                softcap = float(val)
+    return out_mult, softcap
+
+
 def _resolve_backbone_and_head(model: nn.Module) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
-    """Return ``(backbone, lm_head)`` if hidden states can be extracted without running ``lm_head``."""
+    """Return ``(backbone, lm_head)`` if hidden states can be extracted without running ``lm_head``.
+
+    Automatically wraps ``lm_head`` when the model applies post-head ``output_multiplier``
+    or ``final_logit_softcapping`` (e.g. MuseGlimmer, Gemma-2/3) so chunked student logits
+    stay on the exact same temperature and softcapping scale as ``model(input_ids=...)``.
+    """
     lm_head = _find_lm_head_module(model)
     if lm_head is None:
         return None, None
@@ -670,6 +734,14 @@ def _resolve_backbone_and_head(model: nn.Module) -> Tuple[Optional[nn.Module], O
         backbone = getattr(model, "transformer")
     if backbone is None:
         return None, None
+
+    out_mult, softcap = _extract_logit_postprocess_params(model)
+    if (out_mult is not None and out_mult != 1.0) or (softcap is not None and softcap > 0.0):
+        lm_head = _LogitPostprocessHead(
+            lm_head,
+            output_multiplier=out_mult,
+            final_logit_softcapping=softcap,
+        )
     return backbone, lm_head
 
 

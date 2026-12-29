@@ -840,3 +840,67 @@ def test_qad_export_reloads_with_wmma_gpu(tmp_path: Path) -> None:
     with torch.no_grad():
         logits = reloaded_wmma(input_ids=docs[0].ids.to("cuda:0"))
     assert bool(torch.isfinite(logits).all())
+
+
+def test_qad_respects_output_multiplier_and_final_logit_softcapping() -> None:
+    """Verify qad.py preserves post-lm_head output_multiplier and final_logit_softcapping."""
+    from types import SimpleNamespace
+    from srd_quark_plugin.qad import _forward_doc_kl_loss
+
+    class _SoftcappedCausalLM(_MiniCausalLM):
+        def __init__(self) -> None:
+            super().__init__(vocab=64, hidden=64, inter=128, n_layers=1)
+            self.config = SimpleNamespace(
+                text_config=SimpleNamespace(
+                    output_multiplier=0.19611613513818404,
+                    final_logit_softcapping=20.0,
+                )
+            )
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            h = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
+            logits = self.lm_head(h) * 25.0  # large scale so mult & softcap strongly alter distribution
+            tcfg = self.config.text_config
+            logits = logits * tcfg.output_multiplier
+            logits = torch.tanh(logits / tcfg.final_logit_softcapping) * tcfg.final_logit_softcapping
+            return SimpleNamespace(logits=logits)
+
+    # Fold * 25.0 directly into lm_head.weight so lm_head + mult + softcap == model.forward
+    torch.manual_seed(909)
+    tp_i8 = _make_quick_tp_i8(seed=2026)
+    teacher = _SoftcappedCausalLM().eval()
+    with torch.no_grad():
+        teacher.lm_head.weight.mul_(25.0)
+    # Remove extra * 25.0 now that it's inside lm_head.weight
+    def _clean_fwd(input_ids, attention_mask=None, use_cache=False):
+        h = teacher.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache)
+        logits = teacher.lm_head(h)
+        tcfg = teacher.config.text_config
+        logits = logits * tcfg.output_multiplier
+        logits = torch.tanh(logits / tcfg.final_logit_softcapping) * tcfg.final_logit_softcapping
+        return SimpleNamespace(logits=logits)
+
+    teacher.forward = _clean_fwd  # type: ignore[method-assign]
+    docs = _make_documents(vocab=64, num_docs=2, seq_len=16, seed=910, partition="calibration")
+    t_train = build_teacher(teacher, docs, device=torch.device("cpu"), top_k=8)
+    t_val = build_teacher(teacher, docs, device=torch.device("cpu"), top_k=8)
+
+    # Self-distillation KL on teacher itself must be ~0 (would be >0.3 if mult/softcap were skipped!)
+    rec0 = t_train["documents"][0]
+    self_kl = float(
+        _forward_doc_kl_loss(teacher, rec0, torch.device("cpu"), chunk_size=8, include_tail_kl=True).item()
+    )
+    assert abs(self_kl) < 5e-4, f"Expected ~0 self-KL with softcapping/multiplier, got {self_kl}"
+
+    # Perturbed quantized student must converge toward softcapped teacher
+    student = _quantize_mini_model_cpu(teacher, tp_i8, use_hadamard=True, perturb_scale=0.6)
+    student.config = teacher.config
+    res = run_qad_distillation(
+        student,
+        t_train,
+        QADConfig(steps=12, lr=4e-2, warmup_steps=2, grad_accum_steps=1, chunk_size=8, eval_every=6),
+        teacher_val=t_val,
+        device="cpu",
+    )
+    assert res["accepted"] is True
+    assert res["final_kld"] < res["baseline_kld"] * 0.7

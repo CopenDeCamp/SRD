@@ -16,6 +16,7 @@ from srd_quark_plugin import (
     chunked_lm_head_kl_backward,
     run_1f1b_pipeline_step,
 )
+from srd_quark_plugin.numeric import sum64_rows
 
 
 class _ToyBlock(nn.Module):
@@ -56,7 +57,7 @@ def _make_teacher_entries(
             lp = F.log_softmax(logits.float(), dim=-1)
             top_lp, top_idx = torch.topk(lp, k=top_k, dim=-1)
             top_p = torch.exp(top_lp)
-            tail_p = (1.0 - top_p.sum(dim=-1)).clamp_min(1e-7)
+            tail_p = (1.0 - sum64_rows(top_p.to(dtype=torch.float64))).clamp_min(1e-7).to(dtype=torch.float32)
             tail_lp = torch.log(tail_p)
             entries.append({
                 "ids": ids,
@@ -88,14 +89,16 @@ def _run_reference_sequential(
             logits = model.lm_head(model.final_norm(h[bi : bi + 1]))[0]
             lp_s = F.log_softmax(logits[skip_first_pos:].float(), dim=-1)
             t_idx = e["top_idx"][skip_first_pos:].long()
-            t_p = e["top_p"][skip_first_pos:].float()
             t_lp = e["top_lp"][skip_first_pos:].float()
-            tail_p = e["tail_p"][skip_first_pos:].float()
-            tail_lp = e["tail_lp"][skip_first_pos:].float()
+            t_p = torch.exp(t_lp)
+            tail_p = (1.0 - sum64_rows(t_p.to(dtype=torch.float64))).clamp_min(0.0).to(dtype=torch.float32)
+            pos_tail = tail_p > 1e-7
+            tail_lp = torch.log(tail_p.clamp_min(1e-7))
             lp_s_top = lp_s.gather(-1, t_idx)
             p_s_top_sum = torch.exp(lp_s_top).sum(dim=-1).clamp(max=1.0 - 1e-6)
             lp_s_tail = torch.log1p(-p_s_top_sum)
-            kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_p * (tail_lp - lp_s_tail)
+            tail_kl = torch.where(pos_tail, tail_p * (tail_lp - lp_s_tail), torch.zeros_like(tail_p))
+            kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_kl
             losses.append(kl_tok.mean())
         loss = torch.stack(losses).mean() / float(M)
         loss.backward()

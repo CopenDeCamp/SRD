@@ -298,7 +298,7 @@ class SRD3BFrozenDenseQADLinear(nn.Module):
         x_w = (x2d - self.mu.unsqueeze(0)) * eff_su.unsqueeze(0)
         x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128)
 
-        amax = x_rot.detach().abs().amax(dim=-1, keepdim=True)
+        amax = x_rot.abs().amax(dim=-1, keepdim=True)
         clip_a4 = self.clip_ratio_a4()
         scale4 = (amax * clip_a4).clamp_min(1e-8) / 7.0
         u4 = torch.clamp(x_rot / scale4, -7.0, 7.0)
@@ -385,16 +385,12 @@ class SRD4BFrozenQADLinear(nn.Module):
             w_eff = srd_mod.dequantize_weight(dtype=torch.float32, include_rotation=True).to(device=wdev)
             w_bf16 = w_eff.to(dtype=torch.bfloat16).contiguous().to(device=device)
             if srd_mod.act_mu is not None:
-                mu_d = srd_mod.act_mu.to(device=wdev, dtype=torch.float64)
-                # Precompute (-mu @ W_eff^T) in exact ordered FP64 so forward is F.linear(x, W) + mu_bias
-                mu_corr = -sum64_rows(w_eff.to(dtype=torch.float64) * mu_d.unsqueeze(0)).to(dtype=torch.float32)
-                mu_corr_dev = mu_corr.to(device=device).contiguous()
-                del mu_d, mu_corr
+                act_mu_dev = srd_mod.act_mu.detach().to(device=device, dtype=torch.float32).contiguous().clone()
             else:
-                mu_corr_dev = None
+                act_mu_dev = None
             del w_eff
         self.register_buffer("W_eff_bf16", w_bf16)
-        self.register_buffer("mu_corr", mu_corr_dev)
+        self.register_buffer("act_mu", act_mu_dev)
 
         self.sv_delta = nn.Parameter(torch.zeros((self.out_features,), dtype=torch.float32, device=device))
         mb_init = (
@@ -406,9 +402,13 @@ class SRD4BFrozenQADLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
-        y = F.linear(x.to(device=self.dev, dtype=torch.bfloat16), self.W_eff_bf16).to(dtype=torch.float32)
-        if self.mu_corr is not None:
-            y = y + self.mu_corr
+        x_d = x.to(device=self.dev)
+        if self.act_mu is not None:
+            # Subtract act_mu in FP32 BEFORE BF16 matmul (matching SRDLinear & avoiding BF16 cancellation/DC bias)
+            x_in = (x_d.to(dtype=torch.float32) - self.act_mu).to(dtype=torch.bfloat16)
+        else:
+            x_in = x_d.to(dtype=torch.bfloat16)
+        y = F.linear(x_in, self.W_eff_bf16).to(dtype=torch.float32)
         y = y * torch.exp(self.sv_delta.clamp(-1.5, 1.5)) + self.mean_bias
         return y.to(device=x.device, dtype=orig_dtype)
 
@@ -541,7 +541,10 @@ def precompute_teacher_topk_batched(
                 lp = F.log_softmax(logits[bi].float(), dim=-1)
                 top_lp, top_idx = torch.topk(lp, k=top_k, dim=-1)
                 top_p = torch.exp(top_lp)
-                tail_p = (1.0 - top_p.sum(dim=-1)).clamp_min(1e-7)
+                top_p_sum64 = sum64_rows(torch.exp(top_lp.to(dtype=torch.float64))).to(
+                    device=top_lp.device, dtype=torch.float32
+                )
+                tail_p = (1.0 - top_p_sum64).clamp_min(1e-7)
                 tail_lp = torch.log(tail_p)
                 sh_out.append({
                     "ids": batch[bi],
@@ -635,15 +638,21 @@ def compute_batched_kl_loss(
         logits_sl = logits[skip_first_pos:]
         lp_s = F.log_softmax(logits_sl.float(), dim=-1)
         t_idx = t_entry["top_idx"][skip_first_pos:].to(device=dev, dtype=torch.long)
-        t_p = t_entry["top_p"][skip_first_pos:].to(device=dev, dtype=torch.float32)
         t_lp = t_entry["top_lp"][skip_first_pos:].to(device=dev, dtype=torch.float32)
-        tail_p = t_entry["tail_p"][skip_first_pos:].to(device=dev, dtype=torch.float32)
-        tail_lp = t_entry["tail_lp"][skip_first_pos:].to(device=dev, dtype=torch.float32)
+        t_p = torch.exp(t_lp)
+        tail_p = (
+            (1.0 - sum64_rows(t_p.to(dtype=torch.float64)))
+            .clamp_min(0.0)
+            .to(device=dev, dtype=torch.float32)
+        )
+        pos_tail = tail_p > 1e-7
+        tail_lp = torch.log(tail_p.clamp_min(1e-7))
 
         lp_s_top = lp_s.gather(-1, t_idx)
         p_s_top_sum = torch.exp(lp_s_top).sum(dim=-1).clamp(max=1.0 - 1e-6)
         lp_s_tail = torch.log1p(-p_s_top_sum)
-        kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_p * (tail_lp - lp_s_tail)
+        tail_kl = torch.where(pos_tail, tail_p * (tail_lp - lp_s_tail), torch.zeros_like(tail_p))
+        kl_tok = (t_p * (t_lp - lp_s_top)).sum(dim=-1) + tail_kl
         losses.append(kl_tok.mean())
     return torch.stack(losses).mean()
 
