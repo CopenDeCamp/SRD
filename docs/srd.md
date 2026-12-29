@@ -39,6 +39,5 @@ $$\hat{q} = T_p[p] + d(s)$$
 - **机上検証・`gfx1201` マイクロベンチマーク記録**: [docs/kv/srd_kv_benchmarks.md](kv/srd_kv_benchmarks.md)
 - **残作業・実装前確定事項（TODO）**: [docs/kv/srd_kv_todo.md](kv/srd_kv_todo.md)
 
-### 3. 実装ガイド・詳細レポート（`docs/miscs/`）
-- 推論ランタイム実装ガイド：[docs/miscs/srd_impl_guide.md](miscs/srd_impl_guide.md)
-- PoC 設計経緯・`shelf` 実機最適化・モデル別比較レポート：[docs/miscs/](miscs/)
+### 3. 過去レポート・アーカイブ（`docs/old/`）
+- 初期 PoC 設計経緯・`shelf` 実機最適化・モデル別比較レポート：[docs/old/](old/)

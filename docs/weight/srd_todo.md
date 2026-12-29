@@ -49,3 +49,25 @@
   - `16 KiB` LDS 圧迫による `A` ダブルバッファ不足が実測でボトルネックになった場合のみ、`Hex16x`（1 KiB LDS + 5-bit ディザ `d_u5`）の復号カーネルを検討する。
 - [ ] **`SRD-2.5b`（2.500 bpw）の転用検討（凍結中）**
   - PTQ 主力は不採用（凍結維持）。Speculative Decoding 用 Draft モデル、または Pass 2 フル STE QAT パイプライン確立後の超低ビット実験ティアとしてのみ再開を検討する。
+
+---
+
+## 5. `docs/old/` 廃止のための最新再計測タスク
+
+[docs/old/](../old/) に封印中の 5 本の過去レポートは、いずれも **`signed B` 一本化・平均引き＋$\sqrt{\sigma}$ 白色化（`use_act_whitening`）・`n_band_srd_row_order="orig"`・`quality/balanced` 2 帯構成・最新 `shelf` 融合カーネル** の導入前に計測されたものである。以下を最新コードで再計測して [srd_benchmark.md](./srd_benchmark.md) へ転記すれば、`docs/old/` を安全に削除できる。
+
+- [ ] **R1. 最新 `SRD-4b`（`signed B` 一本化）`gfx1201` マイクロベンチ＆単体精度再計測**（置換対象：`old/srd_poc_report.md`）
+  - 独立 2,048 ブロック（65,536 重み, $N(0,1)$）Gaussian MSE（`raw0` / `raw2`、`sum64` 計測）および合成 4 層（`channel_outliers` / `correlated_acts` 等）の **`use_act_whitening=True` 込み** OutSQNR 対照（vs `EXL3-INT8`）。
+  - `gfx1201` 融合 `iu8` WMMA GEMM（`K=5120, N=10240`, `M=1, 16, 32, 64, 128, 512`）の `signed B`（`^ 0x80808080u`）＋白色化 Epilogue 込みスループット・ISA・`SPILL=0 B`・`max_diff=0` 実測。
+- [ ] **R2. 白色化あり環境での PoC 1 / PoC 2 有効性アブレーション再確認**（置換対象：`old/srd_beat_exl3_poc_results.md`）
+  - `use_act_whitening=True`＋`quality/balanced` 2 帯ベースラインに対し、PoC 2（LDLQ 事前スケール探索＋対角 Hessian 重み付きエンコード）および PoC 1（ブロック連続パラメータ微調整）または軽量 QAD の上積み幅を再計測する。
+  - ※却下・削除済みの PoC 3（`budget.py` 不均一ビット配分）は「全 5 指標悪化により却下」の 1 行根拠のみ [srd_benchmark.md](./srd_benchmark.md) へ残す。
+- [ ] **R3. 軽量実モデル（`Qwen3.5-4B`）最新 `SRD-4b` vs `BF16` / `EXL3-INT8` 比較**（置換対象：`old/srd_qwen35_4b_compare.md`）
+  - 最新 `SRD-4b`（`signed B`・白色化・`n_band_srd_row_order="orig"`）で `Qwen3.5-4B` を量子化し、同一評価セット・`sum64` で KLD / Top-1 / Top-5 / PPL / Logit NMSE を再計測する。
+- [ ] **R4. 主力モデル短文＆長文（`ctx=128 / 4000 / 32K`）対 `BF16`（・`EXL3-INT8`）品質評価**（置換対象：`old/srd_qwen38_27b_bf16_exl3_compare.md`）
+  - 最新 `SRD-4b`（および Pass 2 確定後のハイブリッド構成）で、主力モデル（`Muse-Glimmer-1.5-30B` / 必要に応じて `Qwen3.8-27B`）のマルチドメイン短文・長文 KLD / Top-1 / Top-5 / PPL を計測する。
+- [ ] **R5. 最新 `shelf` 推論ランタイム AB/BA 速度・VRAM・bit 一致実測**（置換対象：`old/srd_shelf_qwen38_27b_results.md`）
+  - `signed B`・`act_mu`/`mean_bias`・`had_n=32` 融合対応後の最新 `shelf` 上で、`tg`（`ctx=128 / 4000`）・`pp512` / `pp2048` / `pp4096` の対称 4-run AB/BA 速度・VRAM（`rank0_arena_used_bytes`）・非融合ベースラインとの bit 一致（`LOGIT_MAX_ABS_DELTA=0`）を計測する。
+  - ※Iteration F 却下等の設計判断メモのうち今後も有効なものだけ [srd_benchmark.md](./srd_benchmark.md) へ要約転記する。
+- [ ] **R6. `docs/old/` 削除＆リンク除去**
+  - R1〜R5 の結果を [srd_benchmark.md](./srd_benchmark.md) に反映完了後、`docs/old/` を削除し、[README.md](../../README.md)・[docs/srd.md](../srd.md)・[srd_benchmark.md](./srd_benchmark.md) から `docs/old/` への参照を除去する。

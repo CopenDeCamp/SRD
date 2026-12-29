@@ -285,6 +285,5 @@ $$
 
 - 重み量子化 計測・ベンチマーク記録：[srd_benchmark.md](./srd_benchmark.md)
 - 重み量子化 残作業（TODO）：[srd_todo.md](./srd_todo.md)
-- 推論ランタイム実装ガイド：[srd_impl_guide.md](../miscs/srd_impl_guide.md)
 - W4A4 ハイブリッド拡張仕様（`Raw-INT4` / `SRD-3b`）：[srd_w4a4_spec.md](./srd_w4a4_spec.md)
 - KV キャッシュ量子化仕様（`SRD-KV`）：[srd_kv_spec.md](../kv/srd_kv_spec.md)

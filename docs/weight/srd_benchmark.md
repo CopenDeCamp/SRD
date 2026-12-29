@@ -9,7 +9,7 @@
 
 ## 1. SRD-4b（4.000 payload bpw / W4A8・W8A8）マイクロベンチマーク＆単体精度
 
-詳細レポート：[srd_poc_report.md](../miscs/srd_poc_report.md) / [srd_beat_exl3_poc_results.md](../miscs/srd_beat_exl3_poc_results.md)
+詳細レポート：[srd_poc_report.md](../old/srd_poc_report.md) / [srd_beat_exl3_poc_results.md](../old/srd_beat_exl3_poc_results.md)
 
 | 指標 | 条件 | 実測結果 | 対照比較 |
 |---|---|---|---|
@@ -23,7 +23,7 @@
 
 ## 2. 実モデル E2E 推論実測（`shelf` / R9700 単独・`Qwen3.8-27B` / `Qwen3.5-4B`）
 
-詳細レポート：[srd_shelf_qwen38_27b_results.md](../miscs/srd_shelf_qwen38_27b_results.md) / [srd_qwen38_27b_bf16_exl3_compare.md](../miscs/srd_qwen38_27b_bf16_exl3_compare.md) / [srd_qwen35_4b_compare.md](../miscs/srd_qwen35_4b_compare.md)
+詳細レポート：[srd_shelf_qwen38_27b_results.md](../old/srd_shelf_qwen38_27b_results.md) / [srd_qwen38_27b_bf16_exl3_compare.md](../old/srd_qwen38_27b_bf16_exl3_compare.md) / [srd_qwen35_4b_compare.md](../old/srd_qwen35_4b_compare.md)
 
 - **`Qwen3.8-27B-SRD`（加重平均 `4.0952 bpw`, Dense `2.20%`）vs `EXL3-INT8`（4-run AB/BA 計測, `shelf` `0f0fe79b`, `--kv-cache-dtype bf16`）**：
   - **`tg`（decode, ctx=128, 64 tok）**: p50 **`35.38 tok/s`**（`28.269 ms/tok`）vs `34.19 tok/s`（**`+3.5%`**）
@@ -108,10 +108,10 @@
 
 ---
 
-## 5. 詳細レポート一覧（`docs/miscs/`）
+## 5. 過去詳細レポート一覧（`docs/old/`）
 
-- [srd_poc_report.md](../miscs/srd_poc_report.md) — SRD 4-bit PoC 設計経緯・ISA/GEMM/Gaussian/Phase 1–3 詳細実測
-- [srd_beat_exl3_poc_results.md](../miscs/srd_beat_exl3_poc_results.md) — 対 EXL3-INT8 精度改善（Phase 1–3）PoC 詳細
-- [srd_shelf_qwen38_27b_results.md](../miscs/srd_shelf_qwen38_27b_results.md) — `shelf` 推論ランタイム最適化・`Qwen3.8-27B` AB/BA 実測
-- [srd_qwen38_27b_bf16_exl3_compare.md](../miscs/srd_qwen38_27b_bf16_exl3_compare.md) — `Qwen3.8-27B` BF16 / EXL3 / SRD 品質比較
-- [srd_qwen35_4b_compare.md](../miscs/srd_qwen35_4b_compare.md) — `Qwen3.5-4B` 量子化比較
+- [srd_poc_report.md](../old/srd_poc_report.md) — SRD 4-bit PoC 設計経緯・ISA/GEMM/Gaussian/Phase 1–3 詳細実測
+- [srd_beat_exl3_poc_results.md](../old/srd_beat_exl3_poc_results.md) — 対 EXL3-INT8 精度改善（Phase 1–3）PoC 詳細
+- [srd_shelf_qwen38_27b_results.md](../old/srd_shelf_qwen38_27b_results.md) — `shelf` 推論ランタイム最適化・`Qwen3.8-27B` AB/BA 実測
+- [srd_qwen38_27b_bf16_exl3_compare.md](../old/srd_qwen38_27b_bf16_exl3_compare.md) — `Qwen3.8-27B` BF16 / EXL3 / SRD 品質比較
+- [srd_qwen35_4b_compare.md](../old/srd_qwen35_4b_compare.md) — `Qwen3.5-4B` 量子化比較

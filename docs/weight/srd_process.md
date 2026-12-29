@@ -55,6 +55,11 @@ Column-parallel 層（`q/k/v`, `gate/up` 等）を TP=2 で出力行分割した
 3. **連結と置換**：`weight_payload`, `scales`, `dense_q_i8`, `dense_scales`, `sv` はシャード順に `axis=0` で連結し、`inv_row_perm` は各シャードの局所置換へ `s * shard_n` を加算して連結する（TP=1 / TP=2 両対応）。
 4. **H1 ブロック LDL キャッシュ共有**：同一入力を共有するシャード間で `H1` のブロック LDL 分解を再利用し、Cholesky 計算を 2 倍高速化する。
 
+### 2.3 Row-Parallel 層の TP シャード対応（$K$ 分割：`o_proj`, `down_proj` 等）
+
+1. **シャード内 `had_k` 閉包**：`k_local = K // tp_size` がシャード境界で分断されないよう、量子化時の `had_k` は `k_local` を割り切る最大幅で決定する（例：`K=640, TP=2 → k_local=320 → had_k=64`）。
+2. **AllReduce 後の 1 回逆回転**：出力側 `had_n`・`sv`・`inv_row_perm` は線形変換のため、各 Rank の部分和を AllReduce した後に 1 回だけ適用しても数学的に厳密一致する（`mean_bias`・`bias` も AllReduce 後に 1 回のみ加算）。
+
 ---
 
 ## 3. 層別感度スキャンと割り当て手順（Step 3）
