@@ -121,3 +121,26 @@ def test_blockwise_8bit_adamw_gpu_smoke() -> None:
     assert torch.isfinite(b).all()
     assert opt.state[w]["is_8bit"] is True
     assert opt.state[b]["is_8bit"] is False
+
+
+def test_blockwise_8bit_adamw_state_on_cpu_matches_gpu() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    dev = torch.device("cuda:0")
+    torch.manual_seed(1234)
+    w0 = torch.randn((300, 300), device=dev, dtype=torch.bfloat16) * 0.03
+    w_gpu = nn.Parameter(w0.clone())
+    w_cpu = nn.Parameter(w0.clone())
+    opt_gpu = Blockwise8BitAdamW([w_gpu], lr=3e-4, block_size=256, chunk_blocks=64, stochastic_rounding=False, state_on_cpu=False)
+    opt_cpu = Blockwise8BitAdamW([w_cpu], lr=3e-4, block_size=256, chunk_blocks=64, stochastic_rounding=False, state_on_cpu=True)
+
+    for _ in range(5):
+        g = torch.randn_like(w0) * 0.05
+        w_gpu.grad = g.clone()
+        w_cpu.grad = g.clone()
+        opt_gpu.step()
+        opt_cpu.step()
+
+    assert torch.equal(w_gpu, w_cpu), "state_on_cpu=True diverged from GPU-resident Blockwise8BitAdamW"
+    sb = opt_cpu.state_bytes()
+    assert "cpu" in sb and sb.get("cuda:0", 0) == 0

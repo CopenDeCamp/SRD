@@ -95,6 +95,7 @@ class Blockwise8BitAdamW(Optimizer):
         chunk_blocks: int = 16384,
         min_8bit_numel: int = 65536,
         stochastic_rounding: bool = True,
+        state_on_cpu: bool = False,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -115,6 +116,7 @@ class Blockwise8BitAdamW(Optimizer):
             chunk_blocks=int(chunk_blocks),
             min_8bit_numel=int(min_8bit_numel),
             stochastic_rounding=bool(stochastic_rounding),
+            state_on_cpu=bool(state_on_cpu),
         )
         super().__init__(params, defaults)
 
@@ -144,6 +146,7 @@ class Blockwise8BitAdamW(Optimizer):
             chunk_blocks = int(group["chunk_blocks"])
             min_8bit = int(group["min_8bit_numel"])
             use_sr = bool(group["stochastic_rounding"])
+            state_on_cpu = bool(group["state_on_cpu"])
 
             for p in group["params"]:
                 if p.grad is None:
@@ -155,17 +158,18 @@ class Blockwise8BitAdamW(Optimizer):
                 state = self.state[p]
                 numel = int(p.numel())
                 use_8bit = numel >= min_8bit
+                state_dev = torch.device("cpu") if (state_on_cpu and use_8bit) else p.device
 
                 if len(state) == 0:
                     state["step"] = 0
                     state["is_8bit"] = use_8bit
                     if use_8bit:
                         n_blocks = (numel + bs - 1) // bs
-                        state["m_q"] = torch.zeros((numel,), dtype=torch.int8, device=p.device)
-                        state["m_s"] = torch.zeros((n_blocks,), dtype=torch.float32, device=p.device)
+                        state["m_q"] = torch.zeros((numel,), dtype=torch.int8, device=state_dev)
+                        state["m_s"] = torch.zeros((n_blocks,), dtype=torch.float32, device=state_dev)
                         # Store sqrt(v) in uint8 [0..255] -> squares dynamic range to ~65,025x
-                        state["v_sqrt_q"] = torch.zeros((numel,), dtype=torch.uint8, device=p.device)
-                        state["v_sqrt_s"] = torch.zeros((n_blocks,), dtype=torch.float32, device=p.device)
+                        state["v_sqrt_q"] = torch.zeros((numel,), dtype=torch.uint8, device=state_dev)
+                        state["v_sqrt_s"] = torch.zeros((n_blocks,), dtype=torch.float32, device=state_dev)
                     else:
                         state["exp_avg"] = torch.zeros((numel,), dtype=torch.float32, device=p.device)
                         state["exp_avg_sq"] = torch.zeros((numel,), dtype=torch.float32, device=p.device)
@@ -217,21 +221,21 @@ class Blockwise8BitAdamW(Optimizer):
                     w_c = p_flat[e0:e1].to(dtype=torch.float32)
 
                     if pad == 0:
-                        ms_c = m_s[b0:b1].unsqueeze(1)
-                        vs_c = v_s[b0:b1].unsqueeze(1)
-                        mq_f = m_q[e0:e1].view(nb, bs).to(dtype=torch.float32) * (1.0 / 127.0)
+                        ms_c = m_s[b0:b1].to(device=p.device).unsqueeze(1)
+                        vs_c = v_s[b0:b1].to(device=p.device).unsqueeze(1)
+                        mq_f = m_q[e0:e1].to(device=p.device, dtype=torch.float32).view(nb, bs) * (1.0 / 127.0)
                         # Inverse signed-sqrt companding: m = sign(q) * q^2 * m_amax
                         m_c = (mq_f * mq_f.abs() * ms_c).view(n_cur)
-                        vq_f = v_q[e0:e1].view(nb, bs).to(dtype=torch.float32) * (1.0 / 255.0)
+                        vq_f = v_q[e0:e1].to(device=p.device, dtype=torch.float32).view(nb, bs) * (1.0 / 255.0)
                         # Inverse 4th-root companding: sqrt(v) = q^2 * sqrt_v_amax
                         v_sqrt_c = (vq_f * vq_f * vs_c).view(n_cur)
                         del mq_f, vq_f
                     else:
-                        ms_c = m_s[b0:b1].repeat_interleave(bs)[:n_cur]
-                        vs_c = v_s[b0:b1].repeat_interleave(bs)[:n_cur]
-                        mq_f = m_q[e0:e1].to(dtype=torch.float32) * (1.0 / 127.0)
+                        ms_c = m_s[b0:b1].to(device=p.device).repeat_interleave(bs)[:n_cur]
+                        vs_c = v_s[b0:b1].to(device=p.device).repeat_interleave(bs)[:n_cur]
+                        mq_f = m_q[e0:e1].to(device=p.device, dtype=torch.float32) * (1.0 / 127.0)
                         m_c = mq_f * mq_f.abs() * ms_c
-                        vq_f = v_q[e0:e1].to(dtype=torch.float32) * (1.0 / 255.0)
+                        vq_f = v_q[e0:e1].to(device=p.device, dtype=torch.float32) * (1.0 / 255.0)
                         v_sqrt_c = vq_f * vq_f * vs_c
                         del mq_f, vq_f
 
@@ -272,15 +276,15 @@ class Blockwise8BitAdamW(Optimizer):
                     m_inv = 1.0 / m_amax.clamp_min(1e-30).unsqueeze(1)
                     m_norm = (m_blk.abs() * m_inv).clamp(0.0, 1.0).sqrt_()
                     m_q_blk = torch.round(torch.copysign(m_norm, m_blk) * 127.0).clamp(-127.0, 127.0).to(dtype=torch.int8)
-                    m_s[b0:b1] = m_amax
-                    m_q[e0:e1] = m_q_blk.view(-1)[:n_cur]
+                    m_s[b0:b1] = m_amax.to(device=m_s.device)
+                    m_q[e0:e1] = m_q_blk.view(-1)[:n_cur].to(device=m_q.device)
 
                     v_amax = v_blk.amax(dim=1)  # [nb], non-negative
                     v_inv = 1.0 / v_amax.clamp_min(1e-30).unsqueeze(1)
                     v_norm = (v_blk * v_inv).clamp(0.0, 1.0).sqrt_()
                     v_q_blk = torch.round(v_norm * 255.0).clamp(0.0, 255.0).to(dtype=torch.uint8)
-                    v_s[b0:b1] = v_amax
-                    v_q[e0:e1] = v_q_blk.view(-1)[:n_cur]
+                    v_s[b0:b1] = v_amax.to(device=v_s.device)
+                    v_q[e0:e1] = v_q_blk.view(-1)[:n_cur].to(device=v_q.device)
 
                     del m_c, v_sqrt_new, m_blk, v_blk, m_norm, v_norm, m_q_blk, v_q_blk
 
