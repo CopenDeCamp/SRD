@@ -100,7 +100,7 @@ Transformer の層感度は **先頭数層とド末尾 1〜2 層が高く、中�
   - 95 mods を §1.2 の前処理＋32 列ブロック LDLQ 後の連続調整済み回転重み `W_rot_adj` で初期化し、Step 0 が厳密 LDLQ PTQ と一致する状態から開始する。
 - **4-GPU 1F1B 学習手順（4 × R9700 / 128 GB VRAM）**：
   1. **VRAM 均等分割 `dmap`**：95 mods の `W_rot`（`12.63 B` BF16）と 321 mods の凍結 `SRD-4b` を 4 GPU へ均等配置し、[`pipeline_qad.py`](../../src/srd_quark_plugin/pipeline_qad.py) の 1F1B パイプライン＋チャンク化 `lm_head` Forward-KL backward（`sum64_rows` 正規化 `tail_p`）で実行する。
-  2. **オプティマイザ**：第一候補は [`Blockwise8BitAdamW`](../../src/srd_quark_plugin/optim8bit.py)（8-bit 状態 CPU オフロード・確率的 BF16 丸め、`--lr-weight 5.0e-6`、ウォームアップ `min(10, max(4, steps // 6))`）、VRAM 圧迫時は `MemoryEfficientAdafactor` へフォールバック。
+  2. **オプティマイザ**：第一候補は [`Blockwise8BitAdamW`](../../src/srd_quark_plugin/optim8bit.py)（8-bit 状態 CPU オフロード・確率的 BF16 丸め、`--lr-weight 1.5e-6`、ウォームアップ `min(10, max(4, steps // 6))`）、VRAM 圧迫時は `MemoryEfficientAdafactor` へフォールバック。
   3. **厳密 LSQ/STE 勾配**：`_QuantLinearSTEFn` により `W_rot`・`i4_scale_delta`・`dense_scale_delta` へ解析的 FP32 LSQ/STE 勾配（非クリップ領域 $q - u$）を伝播し、動的 `amax` も `.detach()` せず `su_delta` 連鎖律を保持する。
   4. **BOS 整合と大バッチ**：学習シーケンスの 50% に `<bos>` を整合付与し、先頭 4 トークンを loss マスク、実効バッチ **`64K tok/step`**（`64 seq × 1024 tok`）で学習する。
 - **本番パック書き出し（再量子化ギャップ `0.000`）**：

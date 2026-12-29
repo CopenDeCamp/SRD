@@ -96,6 +96,7 @@ class Blockwise8BitAdamW(Optimizer):
         min_8bit_numel: int = 65536,
         stochastic_rounding: bool = True,
         state_on_cpu: bool = False,
+        fp32_master_on_cpu: bool = False,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -117,6 +118,7 @@ class Blockwise8BitAdamW(Optimizer):
             min_8bit_numel=int(min_8bit_numel),
             stochastic_rounding=bool(stochastic_rounding),
             state_on_cpu=bool(state_on_cpu),
+            fp32_master_on_cpu=bool(fp32_master_on_cpu),
         )
         super().__init__(params, defaults)
 
@@ -147,6 +149,7 @@ class Blockwise8BitAdamW(Optimizer):
             min_8bit = int(group["min_8bit_numel"])
             use_sr = bool(group["stochastic_rounding"])
             state_on_cpu = bool(group["state_on_cpu"])
+            fp32_master_on_cpu = bool(group["fp32_master_on_cpu"])
 
             for p in group["params"]:
                 if p.grad is None:
@@ -159,6 +162,7 @@ class Blockwise8BitAdamW(Optimizer):
                 numel = int(p.numel())
                 use_8bit = numel >= min_8bit
                 state_dev = torch.device("cpu") if (state_on_cpu and use_8bit) else p.device
+                use_bf16_master = bool(fp32_master_on_cpu and use_8bit and p.dtype == torch.bfloat16)
 
                 if len(state) == 0:
                     state["step"] = 0
@@ -170,6 +174,10 @@ class Blockwise8BitAdamW(Optimizer):
                         # Store sqrt(v) in uint8 [0..255] -> squares dynamic range to ~65,025x
                         state["v_sqrt_q"] = torch.zeros((numel,), dtype=torch.uint8, device=state_dev)
                         state["v_sqrt_s"] = torch.zeros((n_blocks,), dtype=torch.float32, device=state_dev)
+                        if use_bf16_master:
+                            # Scaled FP16 arithmetic residual ((w_f32 - w_bf16) * 1024) on CPU:
+                            # 2 B/param, 0 GPU VRAM, full ~23-bit precision across +/-/0 crossings, 0 SR noise.
+                            state["master_res_f16"] = torch.zeros((numel,), dtype=torch.float16, device="cpu")
                     else:
                         state["exp_avg"] = torch.zeros((numel,), dtype=torch.float32, device=p.device)
                         state["exp_avg_sq"] = torch.zeros((numel,), dtype=torch.float32, device=p.device)
@@ -205,6 +213,8 @@ class Blockwise8BitAdamW(Optimizer):
                 m_s: torch.Tensor = state["m_s"]
                 v_q: torch.Tensor = state["v_sqrt_q"]
                 v_s: torch.Tensor = state["v_sqrt_s"]
+                master_res: Optional[torch.Tensor] = state.get("master_res_f16")
+                on_fp32_chunk = getattr(p, "_on_fp32_chunk", None)
                 n_blocks = int(m_s.shape[0])
 
                 for b0 in range(0, n_blocks, chunk_blocks):
@@ -218,7 +228,12 @@ class Blockwise8BitAdamW(Optimizer):
                     pad = nb * bs - n_cur
 
                     g_c = g_flat[e0:e1].to(dtype=torch.float32)
-                    w_c = p_flat[e0:e1].to(dtype=torch.float32)
+                    if master_res is not None:
+                        res_f32 = master_res[e0:e1].to(device=p.device, dtype=torch.float32) * (1.0 / 1024.0)
+                        w_c = p_flat[e0:e1].to(dtype=torch.float32) + res_f32
+                        del res_f32
+                    else:
+                        w_c = p_flat[e0:e1].to(dtype=torch.float32)
 
                     if pad == 0:
                         ms_c = m_s[b0:b1].to(device=p.device).unsqueeze(1)
@@ -254,7 +269,17 @@ class Blockwise8BitAdamW(Optimizer):
                     w_c.addcdiv_(m_c, denom, value=-step_size)
                     del denom
 
-                    if p.dtype == torch.bfloat16 and use_sr:
+                    if on_fp32_chunk is not None:
+                        on_fp32_chunk(e0, e1, w_c)
+
+                    if master_res is not None:
+                        # Deterministic round-to-nearest BF16 on GPU + scaled FP16 arithmetic residual on CPU
+                        w_bf16 = w_c.to(dtype=torch.bfloat16)
+                        p_flat[e0:e1].copy_(w_bf16)
+                        res_scaled = ((w_c - w_bf16.to(dtype=torch.float32)) * 1024.0).clamp(-65504.0, 65504.0)
+                        master_res[e0:e1] = res_scaled.to(dtype=torch.float16).to(device="cpu")
+                        del w_bf16, res_scaled
+                    elif p.dtype == torch.bfloat16 and use_sr:
                         stochastic_round_bf16_(p_flat[e0:e1], w_c)
                     else:
                         p_flat[e0:e1].copy_(w_c.to(dtype=p.dtype))

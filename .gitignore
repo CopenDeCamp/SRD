@@ -16,6 +16,7 @@ __pycache__
 /research/results/**/*.log
 /research/results/**/chunks/
 /research/results/**/raw_i4_init_chunks/
-/research/results/**/teacher_shards/
+/research/results/**/teacher_shards*/
 /research/results/**/phase*_progress.json
 /research/results/**/phase3_ptq_eval.json
+/research/results/**/*_resume_meta.json

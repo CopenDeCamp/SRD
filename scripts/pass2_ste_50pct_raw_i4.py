@@ -242,14 +242,29 @@ def init_raw_i4_ldlq_state(
     }
 
 
+def _pack_i4_signed(q_i8: torch.Tensor) -> torch.Tensor:
+    """Pack signed INT4 ``[-8, +7]`` int8 tensor ``[..., K]`` into uint8 ``[..., K // 2]``."""
+    nib = q_i8.to(dtype=torch.uint8) & 0x0F
+    return nib[..., 0::2] | (nib[..., 1::2] << 4)
+
+
+def _unpack_i4_to_bf16(packed_u8: torch.Tensor) -> torch.Tensor:
+    """Unpack uint8 ``[R, K // 2]`` two's-complement INT4 ``[-8, +7]`` into BF16 ``[R, K]``."""
+    lo_u = (packed_u8 & 0x0F).to(dtype=torch.int8)
+    lo = torch.where(lo_u >= 8, lo_u - 16, lo_u)
+    hi_u = (packed_u8 >> 4).to(dtype=torch.int8)
+    hi = torch.where(hi_u >= 8, hi_u - 16, hi_u)
+    return torch.stack((lo, hi), dim=-1).reshape(packed_u8.shape[0], packed_u8.shape[1] * 2).to(dtype=torch.bfloat16)
+
+
 class _QuantLinearSTEFn(torch.autograd.Function):
     """Memory-minimal fused LSQ/STE weight quantizer + BF16 linear + per-row output scale.
 
-    Computes ``y_f32 = F.linear(x_bf16, round(clamp(w / s, qmin, qmax)).to(bf16)).float() * s^T``
-    without saving quantized weight ``[R, K]`` or bool mask ``[R, K]`` across autograd
-    (recomputing them in small row chunks during backward), and propagates exact LSQ/STE
-    gradients to ``x``, ``w``, AND ``scale_col`` (including the inner ``-w / s^2``
-    cancellation so unclipped weights contribute ``q - w / s in [-0.5, +0.5]``).
+    When ``q_packed_u8`` (``[R, K // 2]`` uint8) is provided, forward and ``grad_x`` unpack
+    exact signed INT4 codes computed directly from the FP32 CPU master weight during
+    ``Blockwise8BitAdamW.step()`` — completely eliminating the BF16 ULP rounding cliff at
+    only 0.5 B/param GPU VRAM while preserving exact LSQ/STE gradients to ``x``, ``w``, and
+    ``scale_col``.
     """
 
     @staticmethod
@@ -258,6 +273,7 @@ class _QuantLinearSTEFn(torch.autograd.Function):
         x_bf16: torch.Tensor,
         w_bf16: torch.Tensor,
         scale_col: torch.Tensor,
+        q_packed_u8: Optional[torch.Tensor],
         qmin: float,
         qmax: float,
     ) -> torch.Tensor:
@@ -266,15 +282,19 @@ class _QuantLinearSTEFn(torch.autograd.Function):
         q_bf16 = torch.empty_like(w_bf16)
         for r0 in range(0, R, chunk_r):
             r1 = min(r0 + chunk_r, R)
-            u = w_bf16[r0:r1].float().div_(scale_col[r0:r1])
-            u.clamp_(qmin, qmax).round_()
-            q_bf16[r0:r1].copy_(u.to(dtype=torch.bfloat16))
-            del u
+            if q_packed_u8 is not None:
+                q_bf16[r0:r1].copy_(_unpack_i4_to_bf16(q_packed_u8[r0:r1]))
+            else:
+                u = w_bf16[r0:r1].float().div_(scale_col[r0:r1])
+                u.clamp_(qmin, qmax).round_()
+                q_bf16[r0:r1].copy_(u.to(dtype=torch.bfloat16))
+                del u
         raw_f32 = F.linear(x_bf16, q_bf16).to(dtype=torch.float32)
         del q_bf16
         y_f32 = raw_f32 * scale_col.reshape(1, R)
         del raw_f32
         ctx.save_for_backward(x_bf16, w_bf16, scale_col.detach())
+        ctx.q_packed_u8 = q_packed_u8
         ctx.qmin = float(qmin)
         ctx.qmax = float(qmax)
         ctx.chunk_r = chunk_r
@@ -283,6 +303,7 @@ class _QuantLinearSTEFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_y_f32: torch.Tensor):
         x_bf16, w_bf16, scale_col = ctx.saved_tensors
+        q_packed_u8 = ctx.q_packed_u8
         qmin, qmax, chunk_r = ctx.qmin, ctx.qmax, ctx.chunk_r
         R = int(w_bf16.shape[0])
         need_x = ctx.needs_input_grad[0]
@@ -299,17 +320,22 @@ class _QuantLinearSTEFn(torch.autograd.Function):
             s_c = scale_col[r0:r1]
             u_c = w_bf16[r0:r1].float().div_(s_c)
             in_range_c = (u_c >= qmin) & (u_c <= qmax)
-            q_c = u_c.clamp(qmin, qmax).round_()
+            if q_packed_u8 is not None:
+                q_c_bf16 = _unpack_i4_to_bf16(q_packed_u8[r0:r1])
+                q_c = q_c_bf16.float() if (need_s and grad_s is not None) else None
+            else:
+                q_c = u_c.clamp(qmin, qmax).round_()
+                q_c_bf16 = q_c.to(dtype=torch.bfloat16)
             gy_c_f32 = gy_f32[:, r0:r1]
 
             if need_x and grad_x_f32 is not None:
                 gy_scaled_bf16 = (gy_c_f32 * s_c.reshape(1, -1)).to(dtype=torch.bfloat16)
-                grad_x_f32.add_(torch.matmul(gy_scaled_bf16, q_c.to(dtype=torch.bfloat16)))
+                grad_x_f32.add_(torch.matmul(gy_scaled_bf16, q_c_bf16))
                 del gy_scaled_bf16
 
             if (need_w and grad_w is not None) or (need_s and grad_s is not None):
                 gw_hat_c = torch.matmul(gy_c_f32.to(dtype=torch.bfloat16).t(), x_bf16).float()
-                if need_s and grad_s is not None:
+                if need_s and grad_s is not None and q_c is not None:
                     ds_factor = torch.where(in_range_c, q_c - u_c, q_c)
                     grad_s[r0:r1] = (gw_hat_c * ds_factor).sum(dim=1, keepdim=True)
                     del ds_factor
@@ -318,10 +344,10 @@ class _QuantLinearSTEFn(torch.autograd.Function):
                     grad_w[r0:r1].copy_(gw_hat_c.to(dtype=torch.bfloat16))
                 del gw_hat_c
 
-            del u_c, q_c, in_range_c
+            del u_c, q_c, q_c_bf16, in_range_c
 
         grad_x = grad_x_f32.to(dtype=x_bf16.dtype) if grad_x_f32 is not None else None
-        return grad_x, grad_w, grad_s, None, None
+        return grad_x, grad_w, grad_s, None, None, None
 
 
 class RawInt4FullSTELinear(nn.Module):
@@ -357,24 +383,58 @@ class RawInt4FullSTELinear(nn.Module):
         self.H32 = H32_d
 
         N = self.out_features
-        self.W_rot = nn.Parameter(init_rec["W_rot_adj"].to(device=device, dtype=torch.bfloat16).contiguous())
-
-        self.register_buffer("mu", torch.from_numpy(init_rec["mu"].astype(np.float32)).to(device=device))
-        inv_perm = np.empty(N, dtype=np.int64)
-        inv_perm[init_rec["row_perm"]] = np.arange(N, dtype=np.int64)
-        self.register_buffer("inv_row_perm", torch.from_numpy(inv_perm).to(device=device))
+        S = self.dense_shards
+        D = self.dense_per_shard
+        R = self.i4_per_shard
+        W_adj = init_rec["W_rot_adj"]  # [N, K] BF16 on CPU
 
         i4_scl_init = torch.from_numpy(init_rec["i4_scales"].astype(np.float32)).to(device=device)
         self.register_buffer("orig_i4_scales", i4_scl_init)
         self.i4_scale_delta = nn.Parameter(torch.zeros_like(i4_scl_init))
 
-        if self.dense_per_shard > 0:
+        w_i4_shards: List[torch.Tensor] = []
+        w_den_shards: List[torch.Tensor] = []
+        if D > 0:
             den_scl_init = torch.from_numpy(init_rec["dense_scales"].astype(np.float32)).to(device=device)
             self.register_buffer("orig_dense_scales", den_scl_init)
             self.dense_scale_delta = nn.Parameter(torch.zeros_like(den_scl_init))
+            den_scl_cpu = torch.from_numpy(init_rec["dense_scales"].astype(np.float32))
         else:
             self.register_buffer("orig_dense_scales", None)
             self.dense_scale_delta = None
+            den_scl_cpu = None
+
+        for s in range(S):
+            r0 = s * self.shard_n
+            if D > 0 and den_scl_cpu is not None:
+                wd = W_adj[r0 : r0 + D].float()
+                qd = torch.round(wd / den_scl_cpu[s].unsqueeze(1)).clamp(-127.0, 127.0).to(dtype=torch.int8)
+                w_den_shards.append(qd)
+            w_i4_shards.append(W_adj[r0 + D : r0 + self.shard_n].to(dtype=torch.bfloat16))
+
+        # Freeze 4% Dense INT8 weights (only dense_scale_delta trains) to prevent Dense overfitting;
+        # full-parameter STE trains exclusively on the 96% INT4 weights W_i4_rot [S, R, K].
+        w_i4_dev = torch.stack(w_i4_shards, dim=0).to(device=device, dtype=torch.bfloat16).contiguous()
+        self.W_i4_rot = nn.Parameter(w_i4_dev)
+
+        # Packed signed INT4 buffer [S, R, K // 2] uint8 (0.5 B/param GPU VRAM) updated directly
+        # from exact FP32 master chunks during Blockwise8BitAdamW.step() -> ZERO BF16 ULP cliff!
+        q_init_list = []
+        for s in range(S):
+            q_s = torch.round(w_i4_dev[s].float() / i4_scl_init[s].unsqueeze(1)).clamp(-8.0, 7.0).to(dtype=torch.int8)
+            q_init_list.append(_pack_i4_signed(q_s))
+        self.register_buffer("q_i4_packed", torch.stack(q_init_list, dim=0).contiguous())
+        self.W_i4_rot._on_fp32_chunk = self._update_q_i4_from_fp32_chunk  # type: ignore[attr-defined]
+
+        if D > 0:
+            self.register_buffer("W_dense_i8", torch.stack(w_den_shards, dim=0).to(device=device, dtype=torch.int8).contiguous())
+        else:
+            self.register_buffer("W_dense_i8", None)
+
+        self.register_buffer("mu", torch.from_numpy(init_rec["mu"].astype(np.float32)).to(device=device))
+        inv_perm = np.empty(N, dtype=np.int64)
+        inv_perm[init_rec["row_perm"]] = np.arange(N, dtype=np.int64)
+        self.register_buffer("inv_row_perm", torch.from_numpy(inv_perm).to(device=device))
 
         su_init = torch.from_numpy(init_rec["su_whitened"].astype(np.float32)).to(device=device)
         sv_init = torch.from_numpy(init_rec["sv"].astype(np.float32)).to(device=device)
@@ -389,6 +449,17 @@ class RawInt4FullSTELinear(nn.Module):
 
         # Flag: when True, round scales/su/sv to FP16 during forward (exact production eval)
         self.eval_fp16_round: bool = False
+
+    @torch.no_grad()
+    def _update_q_i4_from_fp32_chunk(self, e0: int, e1: int, w_c_f32: torch.Tensor) -> None:
+        """Re-quantize flat FP32 master chunk ``[e0:e1]`` directly into ``self.q_i4_packed``."""
+        K = self.in_features
+        eff_s_flat = self.effective_i4_scales().detach().to(dtype=torch.float16).to(dtype=torch.float32).reshape(-1)
+        r0 = e0 // K
+        r1 = (e1 - 1) // K + 1
+        sc_c = eff_s_flat[r0:r1].repeat_interleave(K)[e0 - r0 * K : e1 - r0 * K]
+        q_c = torch.round(w_c_f32 / sc_c).clamp(-8.0, 7.0).to(dtype=torch.int8)
+        self.q_i4_packed.view(-1)[e0 // 2 : e1 // 2].copy_(_pack_i4_signed(q_c))
 
     def clip_ratio_a4(self) -> torch.Tensor:
         return 0.65 + 0.35 * torch.sigmoid(self.clip_logit)
@@ -433,7 +504,8 @@ class RawInt4FullSTELinear(nn.Module):
         x_w = (x2d - self.mu.unsqueeze(0)) * eff_su.unsqueeze(0)
         x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128)
 
-        amax = x_rot.abs().amax(dim=-1, keepdim=True)
+        # Detach dynamic per-group amax to avoid 128x concentrated argmax gradient spikes
+        amax = x_rot.detach().abs().amax(dim=-1, keepdim=True)
         clip_a4 = self.clip_ratio_a4()
         s4 = (amax * clip_a4).clamp_min(1e-8) / 7.0
         u4 = torch.clamp(x_rot / s4, -7.0, 7.0)
@@ -455,14 +527,11 @@ class RawInt4FullSTELinear(nn.Module):
         eff_i4_s = self.effective_i4_scales()
         shard_outs: List[torch.Tensor] = []
         for s in range(S):
-            r0 = s * self.shard_n
-            if D > 0 and a8_hat is not None and eff_den_s is not None:
-                w_d = self.W_rot[r0 : r0 + D]
-                sd = eff_den_s[s].unsqueeze(1)  # [D, 1]
-                shard_outs.append(_QuantLinearSTEFn.apply(a8_hat, w_d, sd, -127.0, 127.0))
-            w_r = self.W_rot[r0 + D : r0 + self.shard_n]
+            if D > 0 and a8_hat is not None and eff_den_s is not None and self.W_dense_i8 is not None:
+                raw_d = F.linear(a8_hat, self.W_dense_i8[s].to(dtype=torch.bfloat16)).to(dtype=torch.float32)
+                shard_outs.append(raw_d * eff_den_s[s].unsqueeze(0))
             sr = eff_i4_s[s].unsqueeze(1)  # [R, 1]
-            shard_outs.append(_QuantLinearSTEFn.apply(a4_hat, w_r, sr, -8.0, 7.0))
+            shard_outs.append(_QuantLinearSTEFn.apply(a4_hat, self.W_i4_rot[s], sr, self.q_i4_packed[s], -8.0, 7.0))
 
         y_rot = torch.cat(shard_outs, dim=1)
         eff_sv = self.effective_sv()
@@ -472,27 +541,10 @@ class RawInt4FullSTELinear(nn.Module):
 
     @torch.no_grad()
     def export_production_int4_payload(self) -> Dict[str, Any]:
-        """Pack trained weights into exact production signed INT4 [-8,+7] / INT8 [-127,+127] + FP16 scales."""
-        S, D, R = self.dense_shards, self.dense_per_shard, self.i4_per_shard
+        """Export exact production signed INT4 [-8,+7] / INT8 [-127,+127] + FP16 scales (0.000 requant gap)."""
+        S, D = self.dense_shards, self.dense_per_shard
         eff_i4_s = self.effective_i4_scales().to(dtype=torch.float16)
-        i4_s_f32 = eff_i4_s.to(dtype=torch.float32)
         eff_den_s = self.effective_dense_scales().to(dtype=torch.float16) if D > 0 else None
-        den_s_f32 = eff_den_s.to(dtype=torch.float32) if eff_den_s is not None else None
-
-        q_i4_list = []
-        q_den_list = []
-        for s in range(S):
-            r0 = s * self.shard_n
-            if D > 0 and den_s_f32 is not None:
-                w_d = self.W_rot[r0 : r0 + D].float()
-                q_d = torch.round(w_d / den_s_f32[s].unsqueeze(1)).clamp(-127.0, 127.0).to(dtype=torch.int8)
-                q_den_list.append(q_d.cpu())
-            w_r = self.W_rot[r0 + D : r0 + self.shard_n].float()
-            q_r = torch.round(w_r / i4_s_f32[s].unsqueeze(1)).clamp(-8.0, 7.0).to(dtype=torch.int8)
-            # Pack 2 signed 4-bit nibbles per byte (4.000 bpw exact)
-            nib = q_r.to(dtype=torch.uint8) & 0x0F
-            packed_u8 = (nib[:, 0::2] | (nib[:, 1::2] << 4)).cpu().contiguous()
-            q_i4_list.append(packed_u8)
 
         return {
             "layer_idx": self.layer_idx,
@@ -501,9 +553,9 @@ class RawInt4FullSTELinear(nn.Module):
             "in_features": self.in_features,
             "dense_shards": S,
             "dense_per_shard": D,
-            "w_i4_packed_u8": torch.stack(q_i4_list, dim=0),
+            "w_i4_packed_u8": self.q_i4_packed.detach().cpu().contiguous().clone(),
             "i4_scales_fp16": eff_i4_s.cpu(),
-            "w_dense_i8": torch.stack(q_den_list, dim=0) if q_den_list else None,
+            "w_dense_i8": self.W_dense_i8.cpu() if self.W_dense_i8 is not None else None,
             "dense_scales_fp16": eff_den_s.cpu() if eff_den_s is not None else None,
             "mu": self.mu.cpu(),
             "su_fp16": self.effective_su().to(dtype=torch.float16).cpu(),
@@ -549,7 +601,7 @@ def self_test_raw_i4_ste_zero_requant_gap() -> None:
     x_in = X[:8].to(dtype=torch.bfloat16).detach().requires_grad_(True)
     y = mod(x_in)
     y.float().pow(2).mean().backward()
-    assert mod.W_rot.grad is not None and float(mod.W_rot.grad.abs().max().item()) > 0.0
+    assert mod.W_i4_rot.grad is not None and float(mod.W_i4_rot.grad.abs().max().item()) > 0.0
     assert x_in.grad is not None and float(x_in.grad.abs().max().item()) > 0.0
     assert mod.i4_scale_delta.grad is not None
     assert mod.clip_logit.grad is not None
@@ -560,7 +612,7 @@ def self_test_raw_i4_ste_zero_requant_gap() -> None:
     sc_init = (wa.detach().float().abs().amax(dim=1, keepdim=True) * 0.80 / 7.5).clamp_min(1e-5)
     sa = sc_init.clone().requires_grad_(True)
     target_a = torch.randn((16, 96), device=dev, dtype=torch.float32)
-    ya = _QuantLinearSTEFn.apply(xa, wa, sa, -8.0, 7.0)
+    ya = _QuantLinearSTEFn.apply(xa, wa, sa, _pack_i4_signed(torch.round(wa.detach().float() / sc_init).clamp(-8.0, 7.0).to(torch.int8)), -8.0, 7.0)
     ((ya - target_a) ** 2).mean().backward()
 
     xb = xa.detach().clone().requires_grad_(True)
@@ -810,6 +862,18 @@ def load_skeleton_model_for_ste(model_path: Path, dmap: Dict[str, Any]) -> nn.Mo
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument(
+        "--train-corpus",
+        type=Path,
+        default=ROOT / "datasets/pass2_mixed_1024/train_mixed_1024.u32",
+        help="Training corpus .u32 path (packed fixed seq_len .u32 or legacy train_16k.u32)",
+    )
+    parser.add_argument(
+        "--teacher-dir",
+        type=Path,
+        default=None,
+        help="Directory for precomputed BF16 teacher shards (auto-isolated per corpus if omitted)",
+    )
     parser.add_argument("--train-tokens", type=int, default=5_242_880, help="Total STE tokens (default 5.24M = 80 steps x 64K)")
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--seqs-per-step", type=int, default=64, help="64 x 1024 = 65,536 tok/opt_step")
@@ -817,9 +881,12 @@ def main() -> None:
     parser.add_argument("--lm-chunk", type=int, default=512, help="Token chunk size for lm_head KL backward")
     parser.add_argument("--dense-frac", type=float, default=0.04, help="Dense INT8 fraction on 95 Raw-INT4 mods (default 0.04)")
     parser.add_argument("--optimizer", choices=("auto", "adamw8bit", "adafactor"), default="auto")
-    parser.add_argument("--lr-weight", type=float, default=5.0e-6, help="Peak LR for 95 full W_rot params (~0.23% of i4_scale bin)")
-    parser.add_argument("--eval-every", type=int, default=16, help="Evaluate & checkpoint every N opt steps")
-    parser.add_argument("--save-final-payload", action="store_true", help="Save final packed INT4 payload checkpoint (~6.5 GB)")
+    parser.add_argument("--lr-weight", type=float, default=1.5e-6, help="Peak LR for 95 full W_i4_rot params (FP32 CPU master)")
+    parser.add_argument("--eps-weight", type=float, default=1.5e-5, help="AdamW eps for W_i4_rot (damps noisy sub-RMS gradients)")
+    parser.add_argument("--lr-aux-scale", type=float, default=1.0, help="Multiplier for continuous aux param LRs")
+    parser.add_argument("--freeze-w-steps", type=int, default=2, help="Warmup steps keeping W_i4_rot frozen while continuous params settle")
+    parser.add_argument("--eval-every", type=int, default=12, help="Evaluate & checkpoint every N opt steps")
+    parser.add_argument("--save-final-payload", action="store_true", help="Save final packed INT4 + SRD-4b delta + norm checkpoint (~6.5 GB)")
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -849,11 +916,34 @@ def main() -> None:
         f"[Plan] Pass 2 v2.4 Full-STE: {len(target_95)} Raw-INT4 per-ch {100*args.dense_frac:.0f}% Dense mods "
         f"({100*p95/total_params:.2f}% params) + 321 frozen Pass 1 SRD-4b mods | "
         f"{total_opt_steps} steps x {args.seqs_per_step*args.seq_len:,} tok = {args.train_tokens:,} tok "
-        f"(optimizer={args.optimizer}, lr_w={args.lr_weight:.1e}, micro_bs={args.micro_bs})",
+        f"(optimizer={args.optimizer}, lr_w={args.lr_weight:.1e}, eps_w={args.eps_weight:.1e}, micro_bs={args.micro_bs})",
         flush=True,
     )
 
-    teacher_dir = out_dir / "teacher_shards"
+    train_corpus_path: Path = args.train_corpus
+    if not train_corpus_path.is_absolute():
+        train_corpus_path = (ROOT / train_corpus_path).resolve()
+    if not train_corpus_path.is_file():
+        raise FileNotFoundError(f"Training corpus not found: {train_corpus_path}")
+
+    corpus_manifest_path = train_corpus_path.parent / "manifest.json"
+    corpus_manifest: Optional[Dict[str, Any]] = None
+    is_packed_fixed_u32 = False
+    if corpus_manifest_path.is_file():
+        try:
+            _cm = json.loads(corpus_manifest_path.read_text(encoding="utf-8"))
+            if _cm.get("format") == "packed_fixed_seq_u32":
+                corpus_manifest = _cm
+                is_packed_fixed_u32 = True
+        except Exception:
+            pass
+
+    if args.teacher_dir is not None:
+        teacher_dir = args.teacher_dir if args.teacher_dir.is_absolute() else (ROOT / args.teacher_dir).resolve()
+    elif train_corpus_path.name == "train_16k.u32" and not is_packed_fixed_u32:
+        teacher_dir = out_dir / "teacher_shards"
+    else:
+        teacher_dir = out_dir / f"teacher_shards_{train_corpus_path.stem}"
     teacher_dir.mkdir(parents=True, exist_ok=True)
     eval_cache_path = out_dir / "eval_teachers.pt"
     raw_init_dir = out_dir / "raw_i4_init_chunks"
@@ -861,29 +951,50 @@ def main() -> None:
     ste_resume_path = out_dir / "ste_resume_meta.json"
     report_path = out_dir / "pass2_ste_50pct_report.json"
 
-    # Symlink Pass 1's first 4 teacher shards (0000..2048 = 2.1M tok) if not already present!
-    for sh_start in range(0, min(2048, n_train_seqs), 512):
-        sh_end = sh_start + 512
-        src_sh = PASS1_TEACHER_DIR / f"teacher_shard_{sh_start:04d}_{sh_end:04d}.pt"
-        dst_sh = teacher_dir / src_sh.name
-        if src_sh.is_file() and not dst_sh.exists():
-            dst_sh.symlink_to(src_sh.resolve())
-
-    # Sample deterministic BOS-aligned train sequences:
-    # First 2,048 use exact Pass 1 seed=2026 (matching symlinked shards!), extra seqs use seed=2027.
-    u32_train_path = ROOT / "datasets/sidecar_v7_mini/corpus/train_16k.u32"
-    train_seqs = sample_bos_aligned_train_sequences(u32_train_path, n_seqs=min(2048, n_train_seqs), seq_len=args.seq_len, bos_frac=0.5, seed=2026)
-    if n_train_seqs > 2048:
-        extra_seqs = sample_bos_aligned_train_sequences(u32_train_path, n_seqs=n_train_seqs - 2048, seq_len=args.seq_len, bos_frac=0.5, seed=2027)
-        train_seqs.extend(extra_seqs)
+    if is_packed_fixed_u32 and corpus_manifest is not None:
+        m_seq_len = int(corpus_manifest["seq_len"])
+        m_total_seqs = int(corpus_manifest["total_seqs"])
+        assert m_seq_len == args.seq_len, f"Packed corpus seq_len={m_seq_len} != --seq-len {args.seq_len}"
+        assert n_train_seqs <= m_total_seqs, f"Requested {n_train_seqs} seqs > packed corpus {m_total_seqs}"
+        arr_u32 = np.memmap(train_corpus_path, dtype=np.uint32, mode="r").reshape(m_total_seqs, m_seq_len)
+        train_seqs = [torch.from_numpy(np.array(arr_u32[i], dtype=np.int64, copy=True)) for i in range(n_train_seqs)]
+        print(
+            f"[Corpus] Loaded {len(train_seqs):,} packed mixed sequences ({len(train_seqs)*args.seq_len:,} tok) "
+            f"from {train_corpus_path.name} -> teacher_dir={teacher_dir.name}",
+            flush=True,
+        )
+    else:
+        # Legacy train_16k.u32 path: symlink Pass 1's first 4 teacher shards (0000..2048 = 2.1M tok) if present
+        for sh_start in range(0, min(2048, n_train_seqs), 512):
+            sh_end = sh_start + 512
+            src_sh = PASS1_TEACHER_DIR / f"teacher_shard_{sh_start:04d}_{sh_end:04d}.pt"
+            dst_sh = teacher_dir / src_sh.name
+            if src_sh.is_file() and not dst_sh.exists():
+                dst_sh.symlink_to(src_sh.resolve())
+        train_seqs = sample_bos_aligned_train_sequences(train_corpus_path, n_seqs=min(2048, n_train_seqs), seq_len=args.seq_len, bos_frac=0.5, seed=2026)
+        if n_train_seqs > 2048:
+            extra_seqs = sample_bos_aligned_train_sequences(train_corpus_path, n_seqs=n_train_seqs - 2048, seq_len=args.seq_len, bos_frac=0.5, seed=2027)
+            train_seqs.extend(extra_seqs)
+        print(
+            f"[Corpus] Sampled {len(train_seqs):,} legacy BOS-aligned sequences from {train_corpus_path.name} "
+            f"-> teacher_dir={teacher_dir.name}",
+            flush=True,
+        )
 
     # Check whether Phase 1 (BF16 teachers + 95 Raw-INT4 LDLQ init chunks) is already cached on disk
     chunk_ranges = [(c0, min(50, c0 + 6)) for c0 in range(14, 50, 6)]
     all_init_cached = all((raw_init_dir / f"raw_i4_L{c0:02d}_L{c1-1:02d}.pt").is_file() for c0, c1 in chunk_ranges)
-    all_teachers_cached = all(
-        (teacher_dir / f"teacher_shard_{s:04d}_{min(s+512, n_train_seqs):04d}.pt").is_file()
-        for s in range(0, n_train_seqs, 512)
-    )
+    def _find_teacher_shard(s: int) -> Optional[Path]:
+        sh_end = min(s + 512, n_train_seqs)
+        p_exact = teacher_dir / f"teacher_shard_{s:04d}_{sh_end:04d}.pt"
+        if p_exact.is_file():
+            return p_exact
+        p_full = teacher_dir / f"teacher_shard_{s:04d}_{s + 512:04d}.pt"
+        if p_full.is_file():
+            return p_full
+        return None
+
+    all_teachers_cached = all(_find_teacher_shard(s) is not None for s in range(0, n_train_seqs, 512))
 
     if not (all_init_cached and all_teachers_cached and eval_cache_path.is_file()):
         print("\n[Phase 1 & 2] Loading BF16 Muse-Glimmer-1.5-30B (uniform 4-GPU) for teacher shards & Raw-INT4 LDLQ init...", flush=True)
@@ -1105,8 +1216,8 @@ def main() -> None:
     bf16_val = eval_pack["bf16_val"]
 
     use_opt = "adamw8bit" if args.optimizer in ("auto", "adamw8bit") else "adafactor"
-    # Blockwise8BitAdamW stores 8-bit states on CPU (25.6 GB host RAM, ~2s/step) -> 4.0 B/param on GPU!
-    bytes_per_3b = 4.0 if use_opt == "adamw8bit" else 4.1
+    # Blockwise8BitAdamW stores 8-bit states + FP32 master residual on CPU -> 4.5 B/param on GPU (BF16 W + BF16 grad + 0.5B q_i4_packed)!
+    bytes_per_3b = 4.5 if use_opt == "adamw8bit" else 4.6
     dmap, split_summary = compute_vram_balanced_dmap(
         52, target_95_set, bytes_per_3b=bytes_per_3b, bytes_per_4b=2.0, stage0_extra_gb=1.5, head_extra_gb=1.0,
     )
@@ -1165,8 +1276,8 @@ def main() -> None:
             norm_named.append((name, mod.weight))
     norm_params = [p for _, p in norm_named]
 
-    # Collect parameter groups
-    p_w_rot = [ste_i4_mods[k].W_rot for k in sorted(ste_i4_mods)]
+    # Collect parameter groups (W_dense_i8 is 100% frozen; full STE on 96% INT4 W_i4_rot)
+    p_w_rot = [ste_i4_mods[k].W_i4_rot for k in sorted(ste_i4_mods)]
     p_i4_scl = [ste_i4_mods[k].i4_scale_delta for k in sorted(ste_i4_mods)]
     p_den_scl = [ste_i4_mods[k].dense_scale_delta for k in sorted(ste_i4_mods) if ste_i4_mods[k].dense_scale_delta is not None]
     p_i4_rot = []
@@ -1177,20 +1288,24 @@ def main() -> None:
     p_4b_sv = [ste_4b_mods[k].sv_delta for k in sorted(ste_4b_mods)]
     p_4b_bias = [ste_4b_mods[k].mean_bias for k in sorted(ste_4b_mods)]
 
+    # Order aux groups BEFORE p_w_rot so effective_i4_scales() updates BEFORE W_i4_rot._on_fp32_chunk packs q_i4_packed!
+    aux_s = float(args.lr_aux_scale)
     param_groups = [
-        {"params": p_w_rot,     "lr": args.lr_weight, "weight_decay": 0.0},
-        {"params": p_i4_scl,    "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": p_den_scl,   "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": p_i4_rot,    "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": p_i4_bias,   "lr": 5.0e-5,         "weight_decay": 0.0},
-        {"params": p_i4_clip,   "lr": 1.0e-3,         "weight_decay": 0.0},
-        {"params": p_4b_sv,     "lr": 1.0e-4,         "weight_decay": 0.0},
-        {"params": p_4b_bias,   "lr": 5.0e-5,         "weight_decay": 0.0},
-        {"params": norm_params, "lr": 5.0e-5,         "weight_decay": 0.0},
+        {"params": p_i4_scl,    "lr": 8.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_den_scl,   "lr": 8.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_i4_rot,    "lr": 8.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_i4_bias,   "lr": 4.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_i4_clip,   "lr": 1.0e-3 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_4b_sv,     "lr": 8.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_4b_bias,   "lr": 4.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": norm_params, "lr": 4.0e-5 * aux_s, "eps": 1e-8,            "weight_decay": 0.0},
+        {"params": p_w_rot,     "lr": args.lr_weight, "eps": args.eps_weight, "weight_decay": 0.0},
     ]
+    w_group_idx = len(param_groups) - 1
     all_trainable = [p for g in param_groups for p in g["params"]]
+    p_aux_trainable = [p for g in param_groups[:-1] for p in g["params"]]
     n_train_params = sum(p.numel() for p in all_trainable)
-    print(f"  Total trainable params: {n_train_params:,} ({100*n_train_params/total_params:.2f}% of text params)", flush=True)
+    print(f"  Total trainable params: {n_train_params:,} ({100*n_train_params/total_params:.2f}% of text params; W_dense_i8 FROZEN)", flush=True)
 
     for gi in range(4):
         alloc = torch.cuda.memory_allocated(gi) / float(2**30)
@@ -1203,21 +1318,85 @@ def main() -> None:
             eps=1e-8,
             block_size=256,
             chunk_blocks=16384,
-            stochastic_rounding=True,
+            stochastic_rounding=False,
             state_on_cpu=True,
+            fp32_master_on_cpu=True,
         )
     else:
         opt = MemoryEfficientAdafactor(param_groups, stochastic_rounding=True)
 
-    warmup_steps = min(10, max(4, total_opt_steps // 6))
+    freeze_w_steps = max(0, int(args.freeze_w_steps))
+    warmup_aux = min(4, max(2, total_opt_steps // 10))
+    warmup_w = min(6, max(2, (total_opt_steps - freeze_w_steps) // 6))
 
-    def lr_lambda(step: int) -> float:
-        if step < warmup_steps:
-            return float(step + 1) / float(warmup_steps)
-        prog = float(step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+    def _lr_w_lambda(step: int) -> float:
+        # step is 0-indexed inside LambdaLR before sched.step()
+        if step < freeze_w_steps:
+            return 0.0
+        s = step - freeze_w_steps
+        if s < warmup_w:
+            return float(s + 1) / float(warmup_w)
+        prog = float(s - warmup_w) / float(max(1, total_opt_steps - freeze_w_steps - warmup_w))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    def _lr_aux_lambda(step: int) -> float:
+        if step < warmup_aux:
+            return float(step + 1) / float(warmup_aux)
+        prog = float(step - warmup_aux) / float(max(1, total_opt_steps - warmup_aux))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, [_lr_aux_lambda] * (len(param_groups) - 1) + [_lr_w_lambda])
+
+    group_names = ["i4_scl", "den_scl", "i4_rot", "i4_bias", "i4_clip", "4b_sv", "4b_bias", "norms", "w_i4_rot"]
+    init_param_snap = [
+        [p.detach().float().cpu().clone() for p in g["params"]] if gi < w_group_idx else []
+        for gi, g in enumerate(param_groups)
+    ]
+
+    def format_param_deltas() -> str:
+        parts = []
+        for gi in range(w_group_idx):
+            mx = 0.0
+            for p, p0 in zip(param_groups[gi]["params"], init_param_snap[gi]):
+                d = float((p.detach().float().cpu() - p0).abs().max().item())
+                if d > mx:
+                    mx = d
+            parts.append(f"{group_names[gi]}={mx:.2e}")
+        return " ".join(parts)
+
+    # Snapshot initial exact FP32-master INT4 codes on 3 representative probe layers to track per-step & cumulative bin-flip %
+    probe_keys = [k for k in ((20, "mlp.gate_proj"), (35, "mlp.down_proj"), (45, "mlp.up_proj")) if k in ste_i4_mods]
+    probe_init_q: Dict[Tuple[int, str], torch.Tensor] = {}
+    probe_prev_q: Dict[Tuple[int, str], torch.Tensor] = {}
+    with torch.no_grad():
+        for pk in probe_keys:
+            qm = ste_i4_mods[pk]
+            q0 = qm.q_i4_packed.detach().cpu().clone()
+            probe_init_q[pk] = q0
+            probe_prev_q[pk] = q0.clone()
+
+    def compute_probe_flip_pcts() -> Tuple[float, float]:
+        if not probe_init_q:
+            return 0.0, 0.0
+        changed_cum = 0
+        changed_step = 0
+        total = 0
+        with torch.no_grad():
+            for pk in probe_keys:
+                q_cur = ste_i4_mods[pk].q_i4_packed.detach().cpu()
+                q0 = probe_init_q[pk]
+                qp = probe_prev_q[pk]
+                # Compare both low and high 4-bit nibbles per byte
+                diff0 = q_cur ^ q0
+                changed_cum += int(((diff0 & 0x0F) != 0).sum().item()) + int(((diff0 & 0xF0) != 0).sum().item())
+                diffp = q_cur ^ qp
+                changed_step += int(((diffp & 0x0F) != 0).sum().item()) + int(((diffp & 0xF0) != 0).sum().item())
+                total += int(q_cur.numel()) * 2
+                probe_prev_q[pk] = q_cur.clone()
+        return (
+            100.0 * float(changed_step) / float(max(1, total)),
+            100.0 * float(changed_cum) / float(max(1, total)),
+        )
 
     def eval_both(*, fp16_round: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         for qm in ste_i4_mods.values():
@@ -1238,12 +1417,14 @@ def main() -> None:
         flush=True,
     )
 
-    # Load sharded train teachers into CPU RAM (~2.8 GB for 5.24M tokens)
+    # Load sharded train teachers into CPU RAM (~2.8 GB for 5.24M tokens), slicing from 512-seq shards as needed
     teacher_train: List[Dict[str, torch.Tensor]] = []
     for sh_start in range(0, n_train_seqs, 512):
         sh_end = min(sh_start + 512, n_train_seqs)
-        sh_path = teacher_dir / f"teacher_shard_{sh_start:04d}_{sh_end:04d}.pt"
-        teacher_train.extend(load_ckpt(sh_path))
+        sh_path = _find_teacher_shard(sh_start)
+        assert sh_path is not None, f"Missing teacher shard starting at {sh_start}"
+        sh_data = load_ckpt(sh_path)
+        teacher_train.extend(sh_data[: sh_end - sh_start])
     print(f"  Loaded {len(teacher_train)} train teacher sequences ({len(teacher_train)*args.seq_len:,} tok)", flush=True)
 
     qad_stages, _stage_cache = build_qad_1f1b_stages(model, dmap, micro_bs=args.micro_bs, seq_len=args.seq_len)
@@ -1270,8 +1451,13 @@ def main() -> None:
             for acc_i in range(grad_accum)
         ]
 
+        mb_loss_acc = 0.0
+        t_step0 = time.perf_counter()
+        log_mb_every = max(1, grad_accum // 4)
+
         def _loss_bwd_mb(h_out: torch.Tensor, mb_idx: int) -> float:
-            return chunked_lm_head_kl_backward(
+            nonlocal mb_loss_acc
+            val = chunked_lm_head_kl_backward(
                 h_out,
                 lambda hc: apply_muse_lm_head(model, hc),
                 step_microbatches[mb_idx],
@@ -1279,14 +1465,35 @@ def main() -> None:
                 skip_first_pos=4,
                 token_chunk_size=args.lm_chunk,
             )
+            mb_loss_acc += val
+            done_mb = mb_idx + 1
+            if done_mb % log_mb_every == 0 or done_mb == grad_accum:
+                running_kl = mb_loss_acc * (float(grad_accum) / float(done_mb))
+                dt_s = time.perf_counter() - t_step0
+                print(
+                    f"    [step {opt_step:3d}/{total_opt_steps} mb {done_mb:2d}/{grad_accum:2d}] "
+                    f"running_KL={running_kl:.5f} | step_elapsed={dt_s:5.1f}s",
+                    flush=True,
+                )
+            return val
 
         step_loss = run_1f1b_pipeline_step(qad_stages, step_microbatches, _loss_bwd_mb, stage_via_cpu=True)
 
-        grad_norm_sq = 0.0
-        for p in all_trainable:
+        if opt_step <= freeze_w_steps:
+            for p in p_w_rot:
+                p.grad = None
+
+        gn_w_sq = 0.0
+        for p in p_w_rot:
             if p.grad is not None:
-                grad_norm_sq += float(p.grad.detach().float().pow(2).sum().item())
-        grad_norm = math.sqrt(grad_norm_sq)
+                gn_w_sq += float(p.grad.detach().float().pow(2).sum().item())
+        gn_aux_sq = 0.0
+        for p in p_aux_trainable:
+            if p.grad is not None:
+                gn_aux_sq += float(p.grad.detach().float().pow(2).sum().item())
+        gn_w = math.sqrt(gn_w_sq)
+        gn_aux = math.sqrt(gn_aux_sq)
+        grad_norm = math.sqrt(gn_w_sq + gn_aux_sq)
         if not math.isfinite(grad_norm):
             print(f"  [WARN] Non-finite grad_norm at step {opt_step}; skipping opt.step()", flush=True)
             opt.zero_grad(set_to_none=True)
@@ -1298,10 +1505,11 @@ def main() -> None:
                 if p.grad is not None:
                     p.grad.mul_(scale)
 
+        cur_lr_w_used = opt.param_groups[w_group_idx]["lr"]
         opt.step()
         sched.step()
 
-        if opt_step in (1, 2):
+        if opt_step in (1, 2, freeze_w_steps + 1):
             for gi in range(4):
                 pk = torch.cuda.max_memory_allocated(gi) / float(2**30)
                 cur = torch.cuda.memory_allocated(gi) / float(2**30)
@@ -1311,17 +1519,20 @@ def main() -> None:
                 for gi in range(4):
                     torch.cuda.reset_peak_memory_stats(gi)
 
-        if opt_step % 4 == 0 or opt_step in (1, 2):
-            clips = [float(qm.clip_ratio_a4().item()) for qm in ste_i4_mods.values()]
-            dt = time.perf_counter() - t_tr0
-            tok_done = opt_step * args.seqs_per_step * args.seq_len
-            cur_lr_w = opt.param_groups[0]["lr"]
-            print(
-                f"  step {opt_step:3d}/{total_opt_steps} ({tok_done/1e6:5.2f}M tok) | train_KL={step_loss:.5f} | "
-                f"gnorm={grad_norm:6.3f} | lr_w={cur_lr_w:.2e} | clip_a4=[{min(clips):.3f},{sum(clips)/len(clips):.3f},{max(clips):.3f}] | "
-                f"{tok_done/dt:5.0f} tok/s | {dt/60:5.1f}m",
-                flush=True,
-            )
+        flip_step, flip_cum = compute_probe_flip_pcts()
+        clips = [float(qm.clip_ratio_a4().item()) for qm in ste_i4_mods.values()]
+        dt = time.perf_counter() - t_tr0
+        tok_done = opt_step * args.seqs_per_step * args.seq_len
+        eta_min = (dt / float(opt_step)) * float(total_opt_steps - opt_step) / 60.0
+        print(
+            f"  step {opt_step:3d}/{total_opt_steps} ({tok_done/1e6:5.2f}M tok) | train_KL={step_loss:.5f} | "
+            f"gn_w={gn_w:5.3f} gn_aux={gn_aux:5.3f} | lr_w={cur_lr_w_used:.2e} | "
+            f"flip_step={flip_step:5.3f}% cum={flip_cum:5.2f}% | "
+            f"clip_a4=[{min(clips):.3f},{sum(clips)/len(clips):.3f},{max(clips):.3f}] | "
+            f"{tok_done/dt:5.0f} tok/s | {dt/60:5.1f}m (eta {eta_min:4.1f}m)",
+            flush=True,
+        )
+        print(f"    [max|delta|] {format_param_deltas()}", flush=True)
 
         if opt_step % args.eval_every == 0 or opt_step == total_opt_steps:
             mt, mv = eval_both(fp16_round=True)
@@ -1351,9 +1562,12 @@ def main() -> None:
             atomic_json_save(
                 {
                     "status": "running" if opt_step < total_opt_steps else "completed",
+                    "train_corpus": str(train_corpus_path),
+                    "teacher_dir": str(teacher_dir),
                     "optimizer": use_opt,
                     "dense_frac": args.dense_frac,
                     "lr_weight": args.lr_weight,
+                    "eps_weight": args.eps_weight,
                     "bf16_test": bf16_test,
                     "bf16_val16k": bf16_val,
                     "step0_ptq_test": s0_test,
@@ -1380,12 +1594,16 @@ def main() -> None:
     report = {
         "pass": "pass2_v2.4_raw_int4_full_ste",
         "model": str(MODEL_PATH),
+        "train_corpus": str(train_corpus_path),
+        "teacher_dir": str(teacher_dir),
         "raw_i4_modules_count": len(ste_i4_mods),
         "raw_i4_param_frac": round(p95 / float(total_params), 4),
         "srd4b_modules_count": len(ste_4b_mods),
         "dense_frac": args.dense_frac,
         "optimizer": use_opt,
         "lr_weight": args.lr_weight,
+        "eps_weight": args.eps_weight,
+        "lr_aux_scale": args.lr_aux_scale,
         "trainable_params": n_train_params,
         "train_tokens": args.train_tokens,
         "bf16_test": bf16_test,
@@ -1409,8 +1627,25 @@ def main() -> None:
     if args.save_final_payload:
         pay_path = out_dir / "pass2_raw_i4_packed.pt"
         packed_i4 = {k: ste_i4_mods[k].export_production_int4_payload() for k in sorted(ste_i4_mods)}
-        atomic_torch_save({"raw_i4_packed": packed_i4, "report": report}, pay_path)
-        print(f"  Saved production packed INT4 payload -> {pay_path}", flush=True)
+        srd4b_deltas = {
+            k: {
+                "sv_delta": ste_4b_mods[k].sv_delta.detach().cpu().clone(),
+                "mean_bias": ste_4b_mods[k].mean_bias.detach().cpu().clone(),
+            }
+            for k in sorted(ste_4b_mods)
+        }
+        trained_norms = {name: p.detach().to(dtype=torch.bfloat16).cpu().clone() for name, p in norm_named}
+        atomic_torch_save(
+            {
+                "raw_i4_packed": packed_i4,
+                "srd4b_deltas": srd4b_deltas,
+                "trained_norms": trained_norms,
+                "pass1_ptq_path": str(PASS1_PTQ_PATH),
+                "report": report,
+            },
+            pay_path,
+        )
+        print(f"  Saved complete production W4A4+W4A8 checkpoint -> {pay_path}", flush=True)
 
 
 if __name__ == "__main__":

@@ -144,3 +144,87 @@ def test_blockwise_8bit_adamw_state_on_cpu_matches_gpu() -> None:
     assert torch.equal(w_gpu, w_cpu), "state_on_cpu=True diverged from GPU-resident Blockwise8BitAdamW"
     sb = opt_cpu.state_bytes()
     assert "cpu" in sb and sb.get("cuda:0", 0) == 0
+
+
+def test_blockwise_8bit_adamw_fp32_master_on_cpu_zero_noise_sub_ulp() -> None:
+    """Verify fp32_master_on_cpu=True tracks sub-ULP lr=5e-6 on BF16 with ZERO stochastic-rounding noise."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    dev = torch.device("cuda:0")
+    N, K = 256, 256
+    w_init = torch.full((N, K), 0.015, device=dev, dtype=torch.bfloat16)
+    w_master = nn.Parameter(w_init.clone())
+    w_ref_f32 = nn.Parameter(w_init.float().clone())
+
+    opt_m = Blockwise8BitAdamW(
+        [w_master], lr=5e-6, block_size=256, chunk_blocks=64,
+        min_8bit_numel=1024, state_on_cpu=True, fp32_master_on_cpu=True,
+    )
+    opt_ref = torch.optim.AdamW([w_ref_f32], lr=5e-6, betas=(0.9, 0.95), weight_decay=0.0)
+
+    # 30 steps of constant positive grad -> total delta = -1.5e-4 (~1.2 BF16 ULP, zero random spread!)
+    for _ in range(30):
+        w_master.grad = torch.ones_like(w_master)
+        w_ref_f32.grad = torch.ones_like(w_ref_f32)
+        opt_m.step()
+        opt_ref.step()
+
+    # Every single element must match FP32 AdamW rounded to BF16 with ZERO stochastic variance
+    assert torch.equal(w_master.data, w_ref_f32.data.to(dtype=torch.bfloat16))
+    assert float(w_master.float().std().item()) == 0.0
+    sb = opt_m.state_bytes()
+    assert sb.get("cuda:0", 0) == 0
+
+    # Regression: weights crossing 0.0 (positive -> 0 -> negative -> positive) must stay 100% finite & exact!
+    torch.manual_seed(55)
+    w_zero = torch.randn((256, 256), device=dev, dtype=torch.bfloat16) * 1e-4
+    w_zero[0, :] = 0.0
+    w_zero[1, :] = -0.0
+    p_m = nn.Parameter(w_zero.clone())
+    p_r = nn.Parameter(w_zero.float().clone())
+    om = Blockwise8BitAdamW([p_m], lr=5e-6, block_size=256, chunk_blocks=64, min_8bit_numel=1024, state_on_cpu=True, fp32_master_on_cpu=True)
+    or_ = torch.optim.AdamW([p_r], lr=5e-6, betas=(0.9, 0.95), weight_decay=0.0)
+    for step_i in range(20):
+        g = torch.randn_like(w_zero) * (1.0 if step_i % 2 == 0 else -1.0)
+        p_m.grad = g.clone()
+        p_r.grad = g.float().clone()
+        om.step()
+        or_.step()
+    assert torch.isfinite(p_m).all(), "Non-finite weights after zero-crossing!"
+    max_err = float((p_m.float() - p_r.float()).abs().max().item())
+    assert max_err < 1e-5, f"Zero-crossing master weight error too large: {max_err}"
+
+
+def test_blockwise_8bit_adamw_on_fp32_chunk_hook_and_group_eps() -> None:
+    """Verify _on_fp32_chunk receives exact FP32 master chunks even for sub-BF16-ULP steps."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    dev = torch.device("cuda:0")
+    N, K = 128, 256
+    w0 = torch.full((N, K), 0.01, device=dev, dtype=torch.bfloat16)
+    p = nn.Parameter(w0.clone())
+    p_ref = nn.Parameter(w0.float().clone())
+    captured = torch.empty((N * K,), device=dev, dtype=torch.float32)
+
+    def _hook(e0: int, e1: int, w_c: torch.Tensor) -> None:
+        captured[e0:e1].copy_(w_c)
+
+    p._on_fp32_chunk = _hook  # type: ignore[attr-defined]
+    opt = Blockwise8BitAdamW(
+        [{"params": [p], "lr": 1.0e-6, "eps": 2.0e-5}],
+        betas=(0.9, 0.95), block_size=256, chunk_blocks=32,
+        min_8bit_numel=1024, state_on_cpu=True, fp32_master_on_cpu=True,
+    )
+    opt_ref = torch.optim.AdamW([{"params": [p_ref], "lr": 1.0e-6, "eps": 2.0e-5}], betas=(0.9, 0.95), weight_decay=0.0)
+
+    # 1 step with lr=1e-6 is 60x smaller than BF16 ULP at 0.01, yet _on_fp32_chunk must match FP32 AdamW!
+    g = torch.full((N, K), 2.0e-5, device=dev, dtype=torch.bfloat16)
+    p.grad = g.clone()
+    p_ref.grad = g.float().clone()
+    opt.step()
+    opt_ref.step()
+    err = float((captured.view(N, K) - p_ref.data).abs().max().item())
+    assert err < 1e-8, f"_on_fp32_chunk mismatch vs FP32 AdamW: err={err}"
+    # BF16 param itself did not move, proving hook saw exact sub-ULP FP32 movement
+    assert torch.equal(p.data, w0)
+    assert float((captured.view(N, K) - w0.float()).abs().mean().item()) > 4e-7
