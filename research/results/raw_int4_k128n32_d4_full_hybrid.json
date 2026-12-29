@@ -1,0 +1,107 @@
+{
+  "setup": "Full-Model Hybrid: 95 W4A4 MLP mods (50.2%) + 321 Pass 1 REAL SRD-4b mods",
+  "previous_task886_ref": {
+    "Full: SRD-3b 8% + 4b": {
+      "w4a4_payload_bpw": 3.402,
+      "test": {
+        "kld": 0.11999,
+        "top1": 0.8833,
+        "ppl": 8.2411
+      },
+      "val16k": {
+        "kld": 0.08551,
+        "top1": 0.8904,
+        "ppl": 7.4322
+      }
+    },
+    "Full: Raw i4 perch 8% + 4b": {
+      "w4a4_payload_bpw": 4.32,
+      "test": {
+        "kld": 0.09075,
+        "top1": 0.8959,
+        "ppl": 8.2464
+      },
+      "val16k": {
+        "kld": 0.06186,
+        "top1": 0.9116,
+        "ppl": 7.2513
+      }
+    },
+    "Full: Raw i4 per128 0% + 4b": {
+      "w4a4_payload_bpw": 4.125,
+      "test": {
+        "kld": 0.09526,
+        "top1": 0.9042,
+        "ppl": 8.1802
+      },
+      "val16k": {
+        "kld": 0.07377,
+        "top1": 0.9058,
+        "ppl": 7.1867
+      }
+    }
+  },
+  "new_results": {
+    "raw_i4_k128n32_0pct": {
+      "w4a4_payload_bpw": 4.0,
+      "w4a4_payload_plus_scale_bpw": 4.0039,
+      "trunk_avg_bpw": 4.1042,
+      "avg_h_sqnr_db": 30.694,
+      "test": {
+        "count": 4352,
+        "kld": 0.09697082004567728,
+        "top1": 0.8940716911764706,
+        "top5": 0.9919577205882353,
+        "ppl": 8.324066855569464
+      },
+      "val16k": {
+        "count": 4096,
+        "kld": 0.07255770352995933,
+        "top1": 0.904052734375,
+        "top5": 0.994384765625,
+        "ppl": 7.190594063377084
+      }
+    },
+    "raw_i4_k128n32_4pct": {
+      "w4a4_payload_bpw": 4.1687,
+      "w4a4_payload_plus_scale_bpw": 4.1725,
+      "trunk_avg_bpw": 4.1888,
+      "avg_h_sqnr_db": 30.917,
+      "test": {
+        "count": 4352,
+        "kld": 0.09036530129724182,
+        "top1": 0.8988970588235294,
+        "top5": 0.9942555147058824,
+        "ppl": 8.169414028265265
+      },
+      "val16k": {
+        "count": 4096,
+        "kld": 0.06758270046365913,
+        "top1": 0.9052734375,
+        "top5": 0.993408203125,
+        "ppl": 7.289255042070186
+      }
+    },
+    "raw_i4_perch_4pct": {
+      "w4a4_payload_bpw": 4.1687,
+      "w4a4_payload_plus_scale_bpw": 4.1706,
+      "trunk_avg_bpw": 4.1879,
+      "avg_h_sqnr_db": 30.801,
+      "test": {
+        "count": 4352,
+        "kld": 0.09127641803954387,
+        "top1": 0.9014246323529411,
+        "top5": 0.9933363970588235,
+        "ppl": 8.208929659761122
+      },
+      "val16k": {
+        "count": 4096,
+        "kld": 0.06524910303426039,
+        "top1": 0.906494140625,
+        "top5": 0.9951171875,
+        "ppl": 7.225274510987526
+      }
+    }
+  },
+  "elapsed_sec": 513.4
+}

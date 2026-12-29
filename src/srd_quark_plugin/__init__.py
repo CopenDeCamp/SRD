@@ -140,6 +140,11 @@ from .plugin import (
     SRD_ALGO_NAME,
     build_default_algo_config_map,
 )
+from .optim8bit import (
+    Blockwise8BitAdamW,
+    MemoryEfficientAdafactor,
+    stochastic_round_bf16_,
+)
 from .pipeline_qad import (
     PipelineStageSpec,
     chunked_lm_head_kl_backward,
@@ -295,6 +300,8 @@ __all__ = [
     "StreamingResult",
     "finetune_decoder_block",
     # QAD (fixed-code continuous-parameter distillation)
+    "Blockwise8BitAdamW",
+    "MemoryEfficientAdafactor",
     "PipelineStageSpec",
     "QADConfig",
     "TunableSRDLinear",
