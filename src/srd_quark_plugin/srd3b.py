@@ -98,6 +98,8 @@ def load_srd3b_lib(rebuild: bool = False) -> ctypes.CDLL:
     lib.srd3b_encode_exact_launch.argtypes = [P, P, I, I, P, P, P]
     lib.srd3b_quantize_act_k128_launch.restype = I
     lib.srd3b_quantize_act_k128_launch.argtypes = [P, P, P, ctypes.c_float, P, P, P, P, I, I]
+    lib.srd3b_quantize_act_k64_launch.restype = I
+    lib.srd3b_quantize_act_k64_launch.argtypes = [P, P, P, ctypes.c_float, P, P, P, P, I, I]
     _LIB3B_CACHE[key] = lib
     return lib
 
@@ -369,6 +371,7 @@ def wmma_gemm_srd3b_fused(
     scale_W: Any,
     *,
     group_k128: bool = True,
+    group_k: Optional[int] = None,
     had_n32: bool = True,
     sv: Optional[Any] = None,
     mean_bias: Optional[Any] = None,
@@ -376,7 +379,12 @@ def wmma_gemm_srd3b_fused(
     mt: Optional[int] = None,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Any:
-    """Execute production fused ``SRD-3b`` ``iu4`` WMMA GEMM with §5.3 epilogue."""
+    """Execute production fused ``SRD-3b`` ``iu4`` WMMA GEMM with §5.3 epilogue.
+
+    Supports per-token (``group_k=0``), ``group_k=64`` (``K % 64 == 0``, e.g.
+    ``K_shard = 320`` for 1:1 TP=2 split of ``K = 640``), and ``group_k=128``
+    (``K % 128 == 0``, default when ``group_k is None`` and ``group_k128=True``).
+    """
     import torch
 
     M, K8 = int(A_packed.shape[0]), int(A_packed.shape[1])
@@ -385,8 +393,15 @@ def wmma_gemm_srd3b_fused(
     N = N16 * 16
     if T48 != 48 or K32 * 32 != K:
         raise ValueError(f"Incompatible W_tiles {tuple(W_tiles.shape)} for A_packed ({M}, {K8})")
-    if M % 16 != 0 or N % 32 != 0 or K % 128 != 0:
-        raise ValueError(f"Fused kernel requires M%16==0, N%32==0, K%128==0; got ({M}, {N}, {K})")
+
+    eff_group_k = (128 if group_k128 else 0) if group_k is None else int(group_k)
+    if eff_group_k not in (0, 64, 128):
+        raise ValueError(f"group_k must be 0, 64, or 128; got {eff_group_k}")
+    k_align = eff_group_k if eff_group_k > 0 else 32
+    if M % 16 != 0 or N % 32 != 0 or K % k_align != 0:
+        raise ValueError(
+            f"Fused kernel (group_k={eff_group_k}) requires M%16==0, N%32==0, K%{k_align}==0; got ({M}, {N}, {K})"
+        )
     if mt is None:
         mt = 2 if (M % 32 == 0) else 1
 
@@ -413,7 +428,7 @@ def wmma_gemm_srd3b_fused(
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_wmma_fused_launch(
-                int(mt), int(1 if group_k128 else 0), int(flags),
+                int(mt), int(eff_group_k), int(flags),
                 A_c.data_ptr(), sA_c.data_ptr(), W_c.data_ptr(), tp_c.data_ptr(),
                 sW_c.data_ptr(), sv_ptr, mb_ptr, pm_ptr, out.data_ptr(),
                 M, N, K,
@@ -645,6 +660,78 @@ def quantize_activations_k128_gpu(
     if also_a8:
         return out_a4, out_s4, out_a8, out_s8
     return out_a4, out_s4
+
+
+def quantize_activations_k64_gpu(
+    X: Any,
+    *,
+    mu: Optional[Any] = None,
+    su_whitened: Optional[Any] = None,
+    clip_ratio_a4: float = 1.0,
+    also_a8: bool = False,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[Any, ...]:
+    """Run true 1-pass GPU ``Mean-sub -> sqrt(sigma) -> had_k=64 FWHT -> group K=64 A4(/A8)``.
+
+    Supports ``K % 64 == 0`` (e.g. ``K_shard = 320`` from a 1:1 TP=2 split of ``K = 640``).
+    """
+    import torch
+
+    if X.ndim != 2 or int(X.shape[1]) % 64 != 0:
+        raise ValueError(f"Expected 2D X [M, K] with K%64==0, got {tuple(X.shape)}")
+    dev = X.device
+    M, K = int(X.shape[0]), int(X.shape[1])
+    X_c = X.to(device=dev, dtype=torch.float32).contiguous()
+    mu_c = mu.to(device=dev, dtype=torch.float32).contiguous() if mu is not None else None
+    su_c = su_whitened.to(device=dev, dtype=torch.float32).contiguous() if su_whitened is not None else None
+    mu_ptr = mu_c.data_ptr() if mu_c is not None else 0
+    su_ptr = su_c.data_ptr() if su_c is not None else 0
+
+    out_a4 = torch.empty((M, K // 8), dtype=torch.int32, device=dev)
+    out_s4 = torch.empty((M, K // 64), dtype=torch.float32, device=dev)
+    out_a8 = torch.empty((M, K), dtype=torch.int8, device=dev) if also_a8 else None
+    out_s8 = torch.empty((M, K // 64), dtype=torch.float32, device=dev) if also_a8 else None
+    a8_ptr = out_a8.data_ptr() if out_a8 is not None else 0
+    s8_ptr = out_s8.data_ptr() if out_s8 is not None else 0
+
+    if lib is None:
+        lib = load_srd3b_lib()
+    torch.cuda.synchronize(dev)
+    with _HIP3B_LOCK:
+        with torch.cuda.device(dev):
+            rc = lib.srd3b_quantize_act_k64_launch(
+                X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4),
+                out_a4.data_ptr(), out_s4.data_ptr(), a8_ptr, s8_ptr, M, K,
+            )
+    if rc != 0:
+        raise RuntimeError(f"srd3b_quantize_act_k64_launch failed with HIP error {rc}")
+    torch.cuda.synchronize(dev)
+    if also_a8:
+        return out_a4, out_s4, out_a8, out_s8
+    return out_a4, out_s4
+
+
+def quantize_activations_gpu(
+    X: Any,
+    *,
+    group_k: int = 128,
+    mu: Optional[Any] = None,
+    su_whitened: Optional[Any] = None,
+    clip_ratio_a4: float = 1.0,
+    also_a8: bool = False,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[Any, ...]:
+    """Dispatch 1-pass GPU activation FWHT + A4(/A8) quantization for ``group_k in (64, 128)``."""
+    gk = int(group_k)
+    if gk == 128:
+        return quantize_activations_k128_gpu(
+            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4, also_a8=also_a8, lib=lib
+        )
+    if gk == 64:
+        return quantize_activations_k64_gpu(
+            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4, also_a8=also_a8, lib=lib
+        )
+    raise ValueError(f"Unsupported group_k={group_k}; expected 64 or 128")
 
 
 # =========================================================================
@@ -1126,7 +1213,8 @@ def forward_srd3b_w4a4_gpu(
 ) -> Any:
     """Execute end-to-end W4A4 (SRD-3b i4 + Dense INT8 W8A8) forward on GPU.
 
-    Uses the 1-pass ``group K=128`` activation quantizer (``srd3b_quantize_act_k128_kernel``)
+    Uses the 1-pass ``group K=128`` or ``group K=64`` activation quantizer
+    (``srd3b_quantize_act_k128_kernel`` / ``srd3b_quantize_act_k64_kernel``)
     followed by ``wmma_gemm_srd3b_fused`` for SRD-3b rows and INT8 W8A8 for Dense rows,
     with exact §5.3 epilogue order (``had_n=32 -> sv -> + mean_bias -> row_perm``).
     """
@@ -1137,8 +1225,11 @@ def forward_srd3b_w4a4_gpu(
     dev = X.device
     M, K = int(X.shape[0]), int(X.shape[1])
     N = q.out_features
-    if K % 128 != 0 or q.had_k != 128 or q.had_n != 32:
-        raise ValueError(f"GPU W4A4 path requires K%128==0, had_k=128, had_n=32; got K={K}, ({q.had_k},{q.had_n})")
+    group_k = int(q.had_k)
+    if group_k not in (64, 128) or K % group_k != 0 or q.had_n != 32:
+        raise ValueError(
+            f"GPU W4A4 path requires had_k in (64, 128), K%had_k==0, had_n=32; got K={K}, ({q.had_k},{q.had_n})"
+        )
 
     M_pad = ((M + 15) // 16) * 16
     if M_pad != M:
@@ -1151,8 +1242,8 @@ def forward_srd3b_w4a4_gpu(
     su_d = torch.from_numpy(q.su.astype(np.float32)).to(dev)
     has_dense = q.dense_q_i8.shape[0] > 0
 
-    A4_d, sA4_d, *rest = quantize_activations_k128_gpu(
-        X_pad, mu=mu_d, su_whitened=su_d, clip_ratio_a4=clip_ratio_a4,
+    A4_d, sA4_d, *rest = quantize_activations_gpu(
+        X_pad, group_k=group_k, mu=mu_d, su_whitened=su_d, clip_ratio_a4=clip_ratio_a4,
         also_a8=has_dense, lib=lib,
     )
     A8_d, sA8_d = (rest[0], rest[1]) if has_dense else (None, None)
@@ -1164,7 +1255,7 @@ def forward_srd3b_w4a4_gpu(
     y_rot = torch.empty((M_pad, N), dtype=torch.float32, device=dev)
     shard_n = N // q.dense_shards
     srd_per_shard = shard_n - q.dense_per_shard
-    K128 = K // 128
+    K_groups = K // group_k
 
     for s in range(q.dense_shards):
         dst_base = s * shard_n
@@ -1173,12 +1264,12 @@ def forward_srd3b_w4a4_gpu(
             d1 = d0 + q.dense_per_shard
             dq_d = torch.from_numpy(q.dense_q_i8[d0:d1]).to(device=dev, dtype=torch.float32)  # [D, K]
             ds_d = torch.from_numpy(q.dense_scales[d0:d1].astype(np.float32)).to(device=dev)  # [D]
-            # Exact group K=128 W8A8 dot product
-            a8_g = A8_d.to(dtype=torch.float32).reshape(M_pad, K128, 128)
-            dq_g = dq_d.reshape(q.dense_per_shard, K128, 128)
-            acc_d = torch.zeros((M_pad, q.dense_per_shard), dtype=torch.float32, device=dev)
-            for kg in range(K128):
-                acc_d += torch.matmul(a8_g[:, kg, :], dq_g[:, kg, :].t()) * sA8_d[:, kg:kg + 1]
+            # Exact group K=64/128 W8A8 dot product with ordered FP64 group reduction
+            a8_g = A8_d.to(dtype=torch.float32).reshape(M_pad, K_groups, group_k)
+            dq_g = dq_d.reshape(q.dense_per_shard, K_groups, group_k)
+            acc_g = torch.bmm(a8_g.transpose(0, 1), dq_g.permute(1, 2, 0))  # [K_groups, M_pad, D]
+            scaled_g = (acc_g * sA8_d.transpose(0, 1).unsqueeze(-1)).permute(1, 2, 0).contiguous()
+            acc_d = sum64_rows(scaled_g.to(dtype=torch.float64)).to(dtype=torch.float32)
             y_rot[:, dst_base:dst_base + q.dense_per_shard] = acc_d * ds_d.reshape(1, -1)
 
         if srd_per_shard > 0:
@@ -1187,10 +1278,10 @@ def forward_srd3b_w4a4_gpu(
             pay_s = torch.from_numpy(q.srd_payloads[r0:r1].view(np.int32).copy()).to(dev)
             tiles_s = pack_srd3b_soa_tiles(pay_s)
             sw_s = torch.from_numpy(q.srd_scales[r0:r1].astype(np.float32)).to(dev)
-            # Run fused iu4 WMMA with group K=128 + scale_W (flags=0 -> pre-had_n=32)
+            # Run fused iu4 WMMA with group K=64/128 + scale_W (flags=0 -> pre-had_n=32)
             y_srd = wmma_gemm_srd3b_fused(
                 A4_d, sA4_d, tiles_s, tp_d, sw_s,
-                group_k128=True, had_n32=False, lib=lib,
+                group_k=group_k, had_n32=False, lib=lib,
             )
             y_rot[:, dst_base + q.dense_per_shard:dst_base + shard_n] = y_srd
             del pay_s, tiles_s, sw_s, y_srd

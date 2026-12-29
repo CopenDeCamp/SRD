@@ -227,20 +227,20 @@ __global__ void srd3b_wmma_gemm_i32_kernel(
 
 // =========================================================================
 // 4. Production Fused SRD-3b iu4 WMMA GEMM with:
-//      - Optional group K=128 FP32 activation-scale accumulation (GROUP_K128)
+//      - Optional group K=128 or K=64 FP32 activation-scale accumulation (GROUP_K)
 //      - Register-fused had_n=32 inverse Walsh-Hadamard (0 B LDS!)
 //      - Exact §5.3 epilogue order:
-//          1. scale_W[n] (after group K=128 or per-token scale_A)
+//          1. scale_W[n] (after group K=128 / K=64 or per-token scale_A)
 //          2. had_n=32 inverse FWHT (shfl_xor 1,2,4,8 + (v0 +/- v1) * 1/sqrt(32))
 //          3. sv[n]
 //          4. + mean_bias[n]
 //          5. row_perm[n] scatter store
 //    Fixed NT = 2 (each Wave32 owns 32 contiguous N columns = 1 had_n=32 block).
 // =========================================================================
-template<int MT, bool GROUP_K128, bool HAS_HAD32, bool HAS_SV, bool HAS_BIAS, bool HAS_PERM>
+template<int MT, int GROUP_K, bool HAS_HAD32, bool HAS_SV, bool HAS_BIAS, bool HAS_PERM>
 __global__ void srd3b_wmma_fused_had32_kernel(
     const uint32_t * __restrict__ A_packed,  // [M, K / 8] uint32
-    const float    * __restrict__ scale_A,   // [M, K / 128] (GROUP_K128) or [M] (per-token)
+    const float    * __restrict__ scale_A,   // [M, K / GROUP_K] (GROUP_K>0) or [M] (per-token)
     const uint32_t * __restrict__ W_tiles,   // [N / 16, K / 32, 48] uint32 SoA
     const uint16_t * __restrict__ t_nibble,  // [256] uint16 (512 B LDS)
     const float    * __restrict__ scale_W,   // [N] float32
@@ -250,6 +250,7 @@ __global__ void srd3b_wmma_fused_had32_kernel(
     float          * __restrict__ out,       // [M, N] float32
     int M, int N, int K
 ) {
+    static_assert(GROUP_K == 0 || GROUP_K == 64 || GROUP_K == 128, "GROUP_K must be 0, 64, or 128");
     constexpr int NT = 2; // 2 x 16 = 32 columns per Wave32 (exact had_n=32 pair!)
     __shared__ uint16_t s_tp[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
@@ -269,12 +270,15 @@ __global__ void srd3b_wmma_fused_had32_kernel(
 
     int K32 = K >> 5;
     int K8  = K >> 3;
-    int K128 = K >> 7;
     const uint32_t *w_base = W_tiles + (size_t)n_tile_base * K32 * 48;
 
     float acc_f[MT][NT][8];
 
-    if constexpr (GROUP_K128) {
+    if constexpr (GROUP_K > 0) {
+        constexpr int K_BLOCKS_PER_GROUP = GROUP_K / 32; // 2 for K=64, 4 for K=128
+        constexpr int K_SHIFT = (GROUP_K == 64) ? 6 : 7;
+        int n_groups = K >> K_SHIFT;
+
         #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
             #pragma unroll
@@ -283,7 +287,7 @@ __global__ void srd3b_wmma_fused_had32_kernel(
                 for (int i = 0; i < 8; ++i)
                     acc_f[mt][nt][i] = 0.0f;
 
-        for (int kg = 0; kg < K128; ++kg) {
+        for (int kg = 0; kg < n_groups; ++kg) {
             v8i acc_i[MT][NT];
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
@@ -291,9 +295,9 @@ __global__ void srd3b_wmma_fused_had32_kernel(
                 for (int nt = 0; nt < NT; ++nt)
                     acc_i[mt][nt] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-            int k32_base = kg << 2;
+            int k32_base = kg * K_BLOCKS_PER_GROUP;
             #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
+            for (int kk = 0; kk < K_BLOCKS_PER_GROUP; ++kk) {
                 int k32 = k32_base + kk;
                 v2i a_reg[MT];
                 int k_u32 = (k32 << 2) + (sub_half << 1);
@@ -318,13 +322,13 @@ __global__ void srd3b_wmma_fused_had32_kernel(
                 }
             }
 
-            // Accumulate group K=128 integer tile into FP32 with scale_A[row, kg]
+            // Accumulate group K=64/128 integer tile into FP32 with scale_A[row, kg]
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 int row0 = m_block + mt * 16 + sub_half * 8;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float sa = scale_A[(size_t)(row0 + i) * K128 + kg];
+                    float sa = scale_A[(size_t)(row0 + i) * n_groups + kg];
                     acc_f[mt][0][i] += (float)acc_i[mt][0][i] * sa;
                     acc_f[mt][1][i] += (float)acc_i[mt][1][i] * sa;
                 }
@@ -835,6 +839,115 @@ __global__ void srd3b_quantize_act_k128_kernel(
     }
 }
 
+// =========================================================================
+// 7b. True 1-Pass Group K=64 Online Activation Preprocessor & A4/A8 Quantizer
+//     Supports K % 64 == 0 (e.g. K_shard = 320 from 1:1 TP=2 split of K = 640).
+//     Each Wave32 processes one 64-element had_k=64 block (2 elems/lane):
+//       1) (x - mu) * su_whitened  (1 FMA: mean-sub + sqrt(sigma) whitening + sign)
+//       2) In-register 64-point Sylvester FWHT (2-elem local + 5x shfl_xor)
+//       3) In-register block amax (zero global/LDS sync!)
+//       4) Pack signed A4 in [-7, +7] (with clip_ratio) -> [M, K/8] uint32 + scale_A4[M, K/64]
+//          and optionally A8 in [-127, +127] -> [M, K] int8 + scale_A8[M, K/64]
+// =========================================================================
+__global__ void srd3b_quantize_act_k64_kernel(
+    const float * __restrict__ X,             // [M, K] float32
+    const float * __restrict__ mu,            // [K] float32 (or nullptr)
+    const float * __restrict__ su_whitened,   // [K] float32 (or nullptr)
+    float clip_ratio_a4,                      // e.g. 1.0 or optimal clip (e.g. 0.85)
+    uint32_t * __restrict__ out_A4_packed,    // [M, K / 8] uint32
+    float    * __restrict__ out_scale_A4,     // [M, K / 64] float32
+    int8_t   * __restrict__ out_A8,           // [M, K] int8 (or nullptr)
+    float    * __restrict__ out_scale_A8,     // [M, K / 64] float32 (or nullptr)
+    int M, int K
+) {
+    int K64 = K >> 6;
+    int wave_global = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    int total_blocks = M * K64;
+    if (wave_global >= total_blocks) return;
+
+    int m = wave_global / K64;
+    int kg = wave_global - m * K64;
+    int lane = threadIdx.x & 31;
+    int k_base = kg << 6;
+
+    // Each lane holds 2 contiguous elements: k = k_base + lane*2 + {0, 1}
+    float v[2];
+    int k0 = k_base + (lane << 1);
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float xval = X[(size_t)m * K + k0 + j];
+        if (mu != nullptr) xval -= mu[k0 + j];
+        if (su_whitened != nullptr) xval *= su_whitened[k0 + j];
+        v[j] = xval;
+    }
+
+    // 1. Local 2-point Sylvester FWHT (stage 1, stride 1)
+    {
+        float a0 = v[0] + v[1];
+        float a1 = v[0] - v[1];
+        v[0] = a0;
+        v[1] = a1;
+    }
+    // 2. Across-lane 32-point Sylvester FWHT (stages 2..6, shfl_xor 1,2,4,8,16)
+    #pragma unroll
+    for (int bit = 1; bit <= 16; bit <<= 1) {
+        float sgn = (lane & bit) ? -1.0f : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float o = __shfl_xor(v[j], bit, 32);
+            v[j] = o + sgn * v[j];
+        }
+    }
+    // Normalize by 1 / sqrt(64) = 0.125 (exact binary float)
+    constexpr float kInvSqrt64 = 0.125f;
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        v[j] *= kInvSqrt64;
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    }
+
+    float scale4 = fmaxf(amax * clip_ratio_a4, 1e-8f) / 7.0f;
+    float inv_s4 = 1.0f / scale4;
+
+    uint32_t nib2 = 0u;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int q = __float2int_rn(v[j] * inv_s4);
+        q = q < -7 ? -7 : (q > 7 ? 7 : q);
+        nib2 |= ((uint32_t)(q & 0xF)) << (4 * j);
+    }
+    // Combine 4 consecutive lanes (2 nibbles each = 8 nibbles) into one uint32
+    uint32_t nib2_odd = __shfl_xor(nib2, 1, 32);
+    uint32_t nib4 = nib2 | (nib2_odd << 8);
+    uint32_t nib4_hi = __shfl_xor(nib4, 2, 32);
+    if ((lane & 3) == 0) {
+        uint32_t packed8 = nib4 | (nib4_hi << 16);
+        out_A4_packed[(size_t)m * (K >> 3) + (k0 >> 3)] = packed8;
+    }
+    if (lane == 0) {
+        out_scale_A4[(size_t)m * K64 + kg] = scale4;
+    }
+
+    if (out_A8 != nullptr && out_scale_A8 != nullptr) {
+        float scale8 = fmaxf(amax, 1e-8f) / 127.0f;
+        float inv_s8 = 1.0f / scale8;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int q = __float2int_rn(v[j] * inv_s8);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            out_A8[(size_t)m * K + k0 + j] = (int8_t)q;
+        }
+        if (lane == 0) {
+            out_scale_A8[(size_t)m * K64 + kg] = scale8;
+        }
+    }
+}
+
 extern "C" {
 
 int srd3b_encode_exact_launch(
@@ -869,6 +982,24 @@ int srd3b_quantize_act_k128_launch(
     int grid = (total_blocks + waves_per_cta - 1) / waves_per_cta;
     hipLaunchKernelGGL(
         srd3b_quantize_act_k128_kernel, dim3(grid), dim3(waves_per_cta * 32), 0, 0,
+        (const float*)X, (const float*)mu, (const float*)su_whitened, clip_ratio_a4,
+        (uint32_t*)out_A4_packed, (float*)out_scale_A4, (int8_t*)out_A8, (float*)out_scale_A8,
+        M, K
+    );
+    return (int)hipGetLastError();
+}
+
+int srd3b_quantize_act_k64_launch(
+    const void *X, const void *mu, const void *su_whitened, float clip_ratio_a4,
+    void *out_A4_packed, void *out_scale_A4, void *out_A8, void *out_scale_A8,
+    int M, int K
+) {
+    int total_blocks = M * (K >> 6);
+    if (total_blocks <= 0) return 0;
+    int waves_per_cta = 4; // 128 threads/CTA
+    int grid = (total_blocks + waves_per_cta - 1) / waves_per_cta;
+    hipLaunchKernelGGL(
+        srd3b_quantize_act_k64_kernel, dim3(grid), dim3(waves_per_cta * 32), 0, 0,
         (const float*)X, (const float*)mu, (const float*)su_whitened, clip_ratio_a4,
         (uint32_t*)out_A4_packed, (float*)out_scale_A4, (int8_t*)out_A8, (float*)out_scale_A8,
         M, K
@@ -918,6 +1049,10 @@ int srd3b_wmma_fused_launch(
     const void *mean_bias, const void *row_perm, void *out,
     int M, int N, int K
 ) {
+    // group_k128 (backward-compatible ABI):
+    //   0           -> per-token (GROUP_K = 0)
+    //   1 or 128    -> group K=128 (GROUP_K = 128)
+    //   2 or 64     -> group K=64  (GROUP_K = 64)
     // flags: bit0=HAS_HAD32, bit1=HAS_SV, bit2=HAS_BIAS, bit3=HAS_PERM
     // NT = 2 -> 4 waves x 32 cols = 128 cols per CTA
     dim3 g((N + 127) / 128, M / (mt * 16)), b(128);
@@ -929,46 +1064,39 @@ int srd3b_wmma_fused_launch(
         (const uint16_t*)t_nibble, (const float*)scale_W, (const float*)sv, \
         (const float*)mean_bias, (const int32_t*)row_perm, (float*)out, M, N, K)
 
+#define DISPATCH_FUSED_GK(GK_) \
+    do { \
+        if (mt == 1) { \
+            if (flags == 15) LAUNCH_FUSED(1, GK_, true, true, true, true); \
+            else if (flags == 7) LAUNCH_FUSED(1, GK_, true, true, true, false); \
+            else if (flags == 1) LAUNCH_FUSED(1, GK_, true, false, false, false); \
+            else LAUNCH_FUSED(1, GK_, false, false, false, false); \
+        } else if (mt == 2) { \
+            if (flags == 15) LAUNCH_FUSED(2, GK_, true, true, true, true); \
+            else if (flags == 7) LAUNCH_FUSED(2, GK_, true, true, true, false); \
+            else if (flags == 1) LAUNCH_FUSED(2, GK_, true, false, false, false); \
+            else LAUNCH_FUSED(2, GK_, false, false, false, false); \
+        } else { \
+            if (flags == 15) LAUNCH_FUSED(4, GK_, true, true, true, true); \
+            else if (flags == 7) LAUNCH_FUSED(4, GK_, true, true, true, false); \
+            else if (flags == 1) LAUNCH_FUSED(4, GK_, true, false, false, false); \
+            else LAUNCH_FUSED(4, GK_, false, false, false, false); \
+        } \
+    } while (0)
+
     // Common fast paths:
     //   flags == 15: full epilogue (had32 + sv + mean_bias + row_perm)
     //   flags == 7:  had32 + sv + mean_bias (no perm)
     //   flags == 1:  had32 only
     //   flags == 0:  scale only
-    if (group_k128) {
-        if (mt == 1) {
-            if (flags == 15) LAUNCH_FUSED(1, true, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(1, true, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(1, true, true, false, false, false);
-            else LAUNCH_FUSED(1, true, false, false, false, false);
-        } else if (mt == 2) {
-            if (flags == 15) LAUNCH_FUSED(2, true, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(2, true, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(2, true, true, false, false, false);
-            else LAUNCH_FUSED(2, true, false, false, false, false);
-        } else {
-            if (flags == 15) LAUNCH_FUSED(4, true, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(4, true, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(4, true, true, false, false, false);
-            else LAUNCH_FUSED(4, true, false, false, false, false);
-        }
+    if (group_k128 == 1 || group_k128 == 128) {
+        DISPATCH_FUSED_GK(128);
+    } else if (group_k128 == 2 || group_k128 == 64) {
+        DISPATCH_FUSED_GK(64);
     } else {
-        if (mt == 1) {
-            if (flags == 15) LAUNCH_FUSED(1, false, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(1, false, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(1, false, true, false, false, false);
-            else LAUNCH_FUSED(1, false, false, false, false, false);
-        } else if (mt == 2) {
-            if (flags == 15) LAUNCH_FUSED(2, false, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(2, false, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(2, false, true, false, false, false);
-            else LAUNCH_FUSED(2, false, false, false, false, false);
-        } else {
-            if (flags == 15) LAUNCH_FUSED(4, false, true, true, true, true);
-            else if (flags == 7) LAUNCH_FUSED(4, false, true, true, true, false);
-            else if (flags == 1) LAUNCH_FUSED(4, false, true, false, false, false);
-            else LAUNCH_FUSED(4, false, false, false, false, false);
-        }
+        DISPATCH_FUSED_GK(0);
     }
+#undef DISPATCH_FUSED_GK
 #undef LAUNCH_FUSED
     return (int)hipGetLastError();
 }

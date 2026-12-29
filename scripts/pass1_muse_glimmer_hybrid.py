@@ -32,6 +32,11 @@ from srd_quark_plugin.config import SRDConfig
 from srd_quark_plugin.corpus import read_corpus
 from srd_quark_plugin.module import SRDLinear
 from srd_quark_plugin.numeric import sum64, sum64_rows
+from srd_quark_plugin.pipeline_qad import (
+    PipelineStageSpec,
+    chunked_lm_head_kl_backward,
+    run_1f1b_pipeline_step,
+)
 from srd_quark_plugin.rotation import make_sign_vector, sylvester_hadamard
 from srd_quark_plugin.scaling import QuantizedSRDWeight, build_device_quant_contexts
 from srd_quark_plugin.srd3b import (
@@ -362,21 +367,34 @@ class SRD4BFrozenQADLinear(nn.Module):
     Folds 100% exactly into SRDLinear.sv and SRDLinear.mean_bias with zero payload changes.
     """
 
-    def __init__(self, srd_mod: SRDLinear, device: torch.device) -> None:
+    def __init__(
+        self,
+        srd_mod: SRDLinear,
+        device: torch.device,
+        *,
+        work_device: Optional[torch.device] = None,
+    ) -> None:
         super().__init__()
         self.dev = device
         self.in_features = srd_mod.in_features
         self.out_features = srd_mod.out_features
-        # Reconstruct exact unrotated effective weight in BF16 (already includes su, had_k, had_n, sv, inv_row_perm)
-        w_eff = srd_mod.dequantize_weight(dtype=torch.float32, include_rotation=True).to(device=device)
-        self.register_buffer("W_eff_bf16", w_eff.to(dtype=torch.bfloat16).contiguous())
-        if srd_mod.act_mu is not None:
-            mu_d = srd_mod.act_mu.to(device=device, dtype=torch.float64)
-            # Precompute (-mu @ W_eff^T) in exact ordered FP64 so forward is F.linear(x, W) + mu_bias
-            mu_corr = -sum64_rows(w_eff.to(dtype=torch.float64) * mu_d.unsqueeze(0)).to(dtype=torch.float32)
-            self.register_buffer("mu_corr", mu_corr.contiguous())
-        else:
-            self.register_buffer("mu_corr", None)
+        wdev = work_device if work_device is not None else device
+        # Reconstruct exact unrotated effective weight in BF16 on wdev (avoids FP64 temp peak on GPU 0)
+        srd_mod.to(wdev)
+        with torch.no_grad():
+            w_eff = srd_mod.dequantize_weight(dtype=torch.float32, include_rotation=True).to(device=wdev)
+            w_bf16 = w_eff.to(dtype=torch.bfloat16).contiguous().to(device=device)
+            if srd_mod.act_mu is not None:
+                mu_d = srd_mod.act_mu.to(device=wdev, dtype=torch.float64)
+                # Precompute (-mu @ W_eff^T) in exact ordered FP64 so forward is F.linear(x, W) + mu_bias
+                mu_corr = -sum64_rows(w_eff.to(dtype=torch.float64) * mu_d.unsqueeze(0)).to(dtype=torch.float32)
+                mu_corr_dev = mu_corr.to(device=device).contiguous()
+                del mu_d, mu_corr
+            else:
+                mu_corr_dev = None
+            del w_eff
+        self.register_buffer("W_eff_bf16", w_bf16)
+        self.register_buffer("mu_corr", mu_corr_dev)
 
         self.sv_delta = nn.Parameter(torch.zeros((self.out_features,), dtype=torch.float32, device=device))
         mb_init = (
@@ -630,6 +648,110 @@ def compute_batched_kl_loss(
     return torch.stack(losses).mean()
 
 
+def build_qad_1f1b_stages(
+    model: nn.Module,
+    dmap: Dict[str, Any],
+    micro_bs: int,
+    seq_len: int,
+) -> Tuple[List[PipelineStageSpec], Dict[int, Dict[str, Any]]]:
+    """Build 4-GPU 1F1B ``PipelineStageSpec`` list with pre-cached masks and RoPE per GPU."""
+    lm = model.model.language_model
+    tcfg = lm.config
+    n_layers = int(tcfg.num_hidden_layers)
+
+    # Group contiguous decoder layers by their assigned GPU index (preserving layer order)
+    stage_groups: List[Tuple[int, List[int]]] = []
+    for i in range(n_layers):
+        g = int(dmap[f"model.language_model.layers.{i}"])
+        if not stage_groups or stage_groups[-1][0] != g:
+            stage_groups.append((g, [i]))
+        else:
+            stage_groups[-1][1].append(i)
+
+    # Precompute shape-fixed causal/sliding masks and RoPE embeddings ONCE for (micro_bs, seq_len)
+    with torch.no_grad():
+        dev0 = torch.device(f"cuda:{stage_groups[0][0]}")
+        dummy_ids = torch.zeros((micro_bs, seq_len), dtype=torch.long, device=dev0)
+        dummy_emb = lm.embed_tokens(dummy_ids)
+        pos_ids = torch.arange(seq_len, device=dev0).unsqueeze(0).expand(micro_bs, seq_len).contiguous()
+        mask_kwargs = {
+            "config": tcfg,
+            "inputs_embeds": dummy_emb,
+            "attention_mask": None,
+            "cache": None,
+            "position_ids": pos_ids,
+        }
+        masks_cpu = {
+            "full_attention": create_causal_mask(**mask_kwargs),
+            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+        }
+        masks_cpu = {k: (v.detach().cpu() if v is not None else None) for k, v in masks_cpu.items()}
+        pos_emb = lm.rotary_emb(dummy_emb, pos_ids)
+        pos_emb_cpu = (pos_emb[0].detach().cpu(), pos_emb[1].detach().cpu())
+        pos_ids_cpu = pos_ids.detach().cpu()
+        del dummy_ids, dummy_emb, pos_ids, pos_emb
+
+    stage_cache: Dict[int, Dict[str, Any]] = {}
+    stages: List[PipelineStageSpec] = []
+
+    for s_idx, (gpu_id, layer_ids) in enumerate(stage_groups):
+        dev = torch.device(f"cuda:{gpu_id}")
+        s_pos_ids = pos_ids_cpu.to(dev)
+        s_pos_emb = (pos_emb_cpu[0].to(dev), pos_emb_cpu[1].to(dev))
+        s_masks = {k: (v.to(dev) if v is not None else None) for k, v in masks_cpu.items()}
+        stage_cache[gpu_id] = {
+            "pos_ids": s_pos_ids,
+            "pos_emb": s_pos_emb,
+            "masks": s_masks,
+            "layers": layer_ids,
+        }
+
+        def _make_stage_fwd(
+            stage_i: int,
+            s_dev: torch.device,
+            l_ids: List[int],
+            pids: torch.Tensor,
+            pemb: Tuple[torch.Tensor, torch.Tensor],
+            smasks: Dict[str, Optional[torch.Tensor]],
+        ):
+            def _fwd(inp_arg: Any, _mb_idx: int) -> torch.Tensor:
+                if stage_i == 0:
+                    ids_d = torch.stack([e["ids"] for e in inp_arg], dim=0).to(s_dev, non_blocking=True)
+                    with torch.no_grad():
+                        emb = lm.embed_tokens(ids_d)
+                    h = emb.detach().requires_grad_(True)
+                else:
+                    h = inp_arg
+                for li in l_ids:
+                    lay = lm.layers[li]
+                    m_in = smasks[tcfg.layer_types[li]]
+                    pe_in = pemb if tcfg.layer_rope_theta[li] else None
+
+                    def _make_layer_fn(
+                        _lay: nn.Module,
+                        _am: Optional[torch.Tensor],
+                        _pe: Optional[Tuple[torch.Tensor, torch.Tensor]],
+                        _pids: torch.Tensor,
+                    ):
+                        def _fn(x_in: torch.Tensor) -> torch.Tensor:
+                            return _lay(x_in, attention_mask=_am, position_embeddings=_pe, position_ids=_pids, cache=None)
+                        return _fn
+
+                    h = ckpt.checkpoint(_make_layer_fn(lay, m_in, pe_in, pids), h, use_reentrant=False)
+                return h
+
+            return _fwd
+
+        stages.append(
+            PipelineStageSpec(
+                device=dev,
+                forward_fn=_make_stage_fwd(s_idx, dev, layer_ids, s_pos_ids, s_pos_emb, s_masks),
+            )
+        )
+
+    return stages, stage_cache
+
+
 # =============================================================================
 # 3. Hidden-State Trajectory Capture & Safetensors Layer Loader (Bottleneck Diag)
 # =============================================================================
@@ -845,9 +967,13 @@ def main() -> None:
     print(f"  Phase 1 finished in {time.perf_counter()-t_p1:.1f}s", flush=True)
 
     # --- Fast-path Resume directly to Phase 6 if Post-QAD checkpoint already exists ---
-    micro_bs = 2       # 2 x 1024 = 2,048 tok/fwd
-    grad_accum = 16    # 16 x 2,048 = 32,768 tok/opt_step
-    seqs_per_step = micro_bs * grad_accum  # 32 seqs/step
+    seqs_per_step = 32  # 32 x 1024 = 32,768 tok/opt_step (invariant across micro_bs for ckpt compat)
+    micro_bs = int(os.environ.get("PASS1_MICRO_BS", "4"))
+    if micro_bs < 1 or seqs_per_step % micro_bs != 0:
+        raise ValueError(f"PASS1_MICRO_BS must divide {seqs_per_step}, got {micro_bs}")
+    grad_accum = seqs_per_step // micro_bs
+    use_1f1b = os.environ.get("PASS1_USE_1F1B", "1").strip().lower() not in ("0", "false", "no", "off")
+    lm_token_chunk = int(os.environ.get("PASS1_LM_CHUNK", "512"))
     total_opt_steps = n_train_seqs // seqs_per_step  # 64 steps = 2,097,152 tok
 
     if qad_ckpt_path.exists():
@@ -1233,6 +1359,17 @@ def main() -> None:
         for p in model.parameters():
             p.requires_grad_(False)
 
+        # Free ALL old BF16 / REAL HIP modules & WMMA tile caches from GPU VRAM BEFORE allocating QAD buffers!
+        for l_idx in range(n_layers):
+            for m_name in ALL_MODS:
+                set_submodule(lm.layers[l_idx], m_name, nn.Identity())
+        for srd_mod in packed_4b.values():
+            srd_mod.to("cpu")
+            srd_mod._wmma_tiles = None
+            srd_mod._wmma_tiles_device = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
         qad_3b_mods: Dict[Tuple[int, str], SRD3BFrozenDenseQADLinear] = {}
         qad_4b_mods: Dict[Tuple[int, str], SRD4BFrozenQADLinear] = {}
 
@@ -1246,13 +1383,21 @@ def main() -> None:
             set_submodule(lm.layers[l_idx], m_name, qmod)
             qad_3b_mods[(l_idx, m_name)] = qmod
 
+        prev_l = -1
         for (l_idx, m_name) in sorted(packed_4b.keys()):
             srd_mod = packed_4b[(l_idx, m_name)]
             g = int(dmap[f"model.language_model.layers.{l_idx}"])
-            qmod = SRD4BFrozenQADLinear(srd_mod, torch.device(f"cuda:{g}"))
+            # Offload FP64 unrotation temporaries for GPU 0 (which holds embed_tokens + 13 full SRD-4b layers) to GPU 2
+            wdev = torch.device("cuda:2") if g == 0 else torch.device(f"cuda:{g}")
+            qmod = SRD4BFrozenQADLinear(srd_mod, torch.device(f"cuda:{g}"), work_device=wdev)
             srd_mod.to("cpu")  # free GPU copy of SRDLinear during QAD
+            srd_mod._wmma_tiles = None
+            srd_mod._wmma_tiles_device = None
             set_submodule(lm.layers[l_idx], m_name, qmod)
             qad_4b_mods[(l_idx, m_name)] = qmod
+            if l_idx != prev_l:
+                torch.cuda.empty_cache()
+                prev_l = l_idx
         torch.cuda.empty_cache()
 
         norm_named: List[Tuple[str, nn.Parameter]] = []
@@ -1350,25 +1495,55 @@ def main() -> None:
                 flush=True,
             )
 
+        qad_stages, qad_stage_cache = (
+            build_qad_1f1b_stages(model, dmap, micro_bs=micro_bs, seq_len=train_seq_len)
+            if use_1f1b
+            else ([], {})
+        )
         print(
             f"\n[Phase 4 Train] steps {start_step}..{total_opt_steps} x {seqs_per_step*train_seq_len:,} tok/step "
-            f"= {total_opt_steps*seqs_per_step*train_seq_len:,} total tokens (micro_bs={micro_bs}, grad_accum={grad_accum})...",
+            f"= {total_opt_steps*seqs_per_step*train_seq_len:,} total tokens "
+            f"(mode={'1F1B-4GPU' if use_1f1b else 'sequential'}, micro_bs={micro_bs}, grad_accum={grad_accum}, lm_chunk={lm_token_chunk})...",
             flush=True,
         )
         t_tr0 = time.perf_counter()
 
         for opt_step in range(start_step, total_opt_steps + 1):
             opt.zero_grad(set_to_none=True)
-            step_loss = 0.0
             base_seq = (opt_step - 1) * seqs_per_step
-            for acc_i in range(grad_accum):
-                s0 = base_seq + acc_i * micro_bs
-                entries = teacher_train[s0:s0 + micro_bs]
-                ids_b = torch.stack([e["ids"] for e in entries], dim=0)
-                hidden_b = forward_checkpointed_hidden_batched(model, ids_b)
-                loss = compute_batched_kl_loss(model, hidden_b, entries, skip_first_pos=4) / float(grad_accum)
-                loss.backward()
-                step_loss += float(loss.item())
+            step_microbatches = [
+                teacher_train[base_seq + acc_i * micro_bs : base_seq + (acc_i + 1) * micro_bs]
+                for acc_i in range(grad_accum)
+            ]
+            if use_1f1b:
+                def _loss_bwd_mb(h_out: torch.Tensor, mb_idx: int) -> float:
+                    return chunked_lm_head_kl_backward(
+                        h_out,
+                        lambda hc: apply_muse_lm_head(model, hc),
+                        step_microbatches[mb_idx],
+                        grad_scale=1.0 / float(grad_accum),
+                        skip_first_pos=4,
+                        token_chunk_size=lm_token_chunk,
+                    )
+
+                step_loss = run_1f1b_pipeline_step(
+                    qad_stages, step_microbatches, _loss_bwd_mb, stage_via_cpu=True
+                )
+            else:
+                step_loss = 0.0
+                for acc_i in range(grad_accum):
+                    entries = step_microbatches[acc_i]
+                    ids_b = torch.stack([e["ids"] for e in entries], dim=0)
+                    hidden_b = forward_checkpointed_hidden_batched(model, ids_b)
+                    step_loss += chunked_lm_head_kl_backward(
+                        hidden_b,
+                        lambda hc: apply_muse_lm_head(model, hc),
+                        entries,
+                        grad_scale=1.0 / float(grad_accum),
+                        skip_first_pos=4,
+                        token_chunk_size=lm_token_chunk,
+                    )
+                    del hidden_b
 
             grad_norm_sq = 0.0
             for p in all_trainable:
@@ -1440,6 +1615,7 @@ def main() -> None:
                 )
                 print(f"  [Checkpoint] Saved QAD resume state @ step {opt_step}/{total_opt_steps} -> {qad_resume_path.name}", flush=True)
 
+        qad_stage_cache.clear()
         teacher_train.clear()
         opt.state.clear()
         gc.collect()
@@ -1469,6 +1645,7 @@ def main() -> None:
             g = int(dmap[f"model.language_model.layers.{l_idx}"])
             srd_mod = packed_4b[key]
             qmod.fold_into_srd_linear(srd_mod)
+            set_submodule(lm.layers[l_idx], m_name, nn.Identity())
             del qmod
             set_submodule(lm.layers[l_idx], m_name, srd_mod.to(f"cuda:{g}"))
 

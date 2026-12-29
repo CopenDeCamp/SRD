@@ -140,6 +140,11 @@ from .plugin import (
     SRD_ALGO_NAME,
     build_default_algo_config_map,
 )
+from .pipeline_qad import (
+    PipelineStageSpec,
+    chunked_lm_head_kl_backward,
+    run_1f1b_pipeline_step,
+)
 from .processor import SRDProcessor
 from .qad import (
     QADConfig,
@@ -214,6 +219,8 @@ from .srd3b import (
     pack_srd3b_block,
     pack_srd3b_soa_tiles,
     pack_t_nibble_u16,
+    quantize_activations_gpu,
+    quantize_activations_k64_gpu,
     quantize_activations_k128_gpu,
     quantize_linear_weight_srd3b,
     quantize_srd3b_codebook,
@@ -288,9 +295,12 @@ __all__ = [
     "StreamingResult",
     "finetune_decoder_block",
     # QAD (fixed-code continuous-parameter distillation)
+    "PipelineStageSpec",
     "QADConfig",
     "TunableSRDLinear",
     "WrappedSRDRecord",
+    "chunked_lm_head_kl_backward",
+    "run_1f1b_pipeline_step",
     "run_qad_distillation",
     "sequence_chunked_topk_kl_loss",
     "unwrap_and_round_qad",
@@ -407,6 +417,8 @@ __all__ = [
     "pack_srd3b_block",
     "pack_srd3b_soa_tiles",
     "pack_t_nibble_u16",
+    "quantize_activations_gpu",
+    "quantize_activations_k64_gpu",
     "quantize_activations_k128_gpu",
     "quantize_linear_weight_srd3b",
     "quantize_srd3b_codebook",
