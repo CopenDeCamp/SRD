@@ -19,24 +19,29 @@
   - `tie_word_embeddings = false`、`vocab_size = 202048`、`final_logit_softcapping = 20.0`
 - **非量子化・分離対象**：`embed_tokens`、`lm_head`、および VLM の Vision 部（50 層・`vision.safetensors` へ分離出力）は非量子化で保持し、テキスト部 52 層 × 8 線形射影 = 416 Linear（25.164B params）を量子化対象とする。
 
-### 1.2 マルチドメインキャリブレーション規約（偏り・ランク不足の防止）
-旧 Pass 1（`16K tok = 64 × 256`・チャット 100%・BOS 100%）や初期試行（`16K tok = 16 × 1024`）では、`down_proj` の入力次元 `K = 15,360 / 19,968` に対してサンプル数が `N/D ≈ 1.0` とギリギリになり、実測で **`L00/L01 down_proj` の H-OutSQNR が見かけ上約 `+6 dB` 過学習（`49 dB` 誤認 → 1M トークン実測で `43 dB`）** するランク不足が生じた。標準フローでは **2 段階キャリブレーション** を採用する：
+### 1.2 マルチドメインキャリブレーション規約（v2・過学習防止・OOD 分離仕様）
+旧 Pass 1（`16K tok`）では `down_proj` のランク不足（`+6 dB` 過学習）が生じ、さらに旧 `sidecar_v7` 1M PTQ＋A 側白色化構成では `sidecar_v7` 隣接評価（`val16k`）に過適合して中立 OOD 4 領域で `EXL3-INT8-4bpw` に逆転された。v2 標準フローでは以下を厳守する：
 
-- **使用コーパス**：[`datasets/pass2_mixed_1024/train_mixed_1024.u32`](../../datasets/pass2_mixed_1024/manifest.json)（64 seq ブロック単位で全 14 ソースを厳密層化：チャット・推論・日本語・コード 50% ＋ 汎用長文・DeepSWE・OSS・スパイク 50%、BOS 比率 `55%`、評価セットと 64-gram リーク `0 件`）。
-- **Step 3 高速プレ PTQ（ビット配分探索・監査用）**：**`131,072 tok`**（`--cal-seqs 128 --cal-batch-size 4`、層化ブロック × 2）。`down_proj` でも `N/D = 6.6〜8.5×` のフルランク Hessian となり、1M 本番とほぼ同じ層別難易度の匂いを保ちつつ収集オーバーヘッドを 1/8 に抑えられる。
-- **Step 5 本番 PTQ（最終焼き上げ）**：**`1,048,576 tok`（1M tok）**（`--cal-seqs 1024 --cal-batch-size 4 --propagate-quant`、層化ブロック × 16、`N/D = 52〜68×`）＋ **EXL3 式の層間逐次誤差伝播**（各層の量子化完了後に実 A8 量子化済み層で次層入力 `cal_h` を更新）。CPU 連続バッファ `13.96 GB` に展開し、`sum64_rows` 1024-tok チャンク化＋`alpha = 1 / total_tokens` スケール済み `addmm_` で高精度かつ省 VRAM に集約する。
+- **OOD 評価の完全分離**：
+  - **選択用 OOD（`ood_select_teachers.pt`）**：`wikitext2_val / gsm8k_dev / mbpp_val / dolly_ja_val`（Step 3 リバランス選択・Step 5 QAD 早期終了専用。**主指標：Full-Vocab KLD、補助指標：Top-1**）。
+  - **最終評価用 OOD（`ood_final_teachers.pt`）**：`wikitext2_test / gsm8k_test / humaneval_test / dolly_ja_test`（**量子化完了まで一切参照禁止**。最終比較専用）。
+- **Step 3（PTQ キャリブレーション＝ExLlamaV3 同一 `512k` コーパス・`128k × 4` 分割＆4 回リバランス）**：
+  - [`datasets/exl3_standard_512k/exl3_standard_512k.u32`](../../datasets/exl3_standard_512k/manifest.json)（ExLlamaV3 `standard_cal_data` と完全同一の `512 × 1024 = 524,288 tok`）を使用し、コーパス差によるバイアスを完全排除する。
+  - `128k × 4` ブロック（`--cal-offset 0 / 128 / 256 / 384`, `--cal-seqs 128`）に分割して **4 回リバランス** を実施し、各回で **`ood_select`（KLD 主指標＋Top-1 補助）** を測定して最良プラン `v_best` を選択する。
+  - 確定した `v_best` を **全 `512k` ExLlamaV3 コーパス（`--cal-offset 0 --cal-seqs 512 --propagate-quant --no-whitening`）** で焼き上げる。
+- **Step 5（1M トークン QAD＝`sidecar_v7 + 日本語 QA` 専用＆`128k` OOD 早期終了）**：
+  - [`datasets/qad_1m_sidecar_jaqa/qad_1m.u32`](../../datasets/qad_1m_sidecar_jaqa/manifest.json)（ExLlamaV3 と別系統の `sidecar_v7` 50% ＋ 日本語 QA `ja-magpie` 50% のみ、`1,048,576 tok`）で軽量 1F1B QAD を実行する。
+  - **`128k` トークン毎（`--eval-every 4`）** に **`ood_select`（KLD 主指標＋Top-1 補助）** を監視し、**過適合が始まった時点で即座に QAD を中断（`--qad-early-stop`）** し、最良チェックポイント（PTQ Step 0 含む）で量子化完了とする。
 
-### 1.3 活性化統計取得・共通前処理・ブロック LDLQ 手順
-順序固定 FP64（`sum64` / `sum64_rows`）規約のもとで各ストリームの $\mu, \sigma, H_I, \mathrm{diag}(H_O)$ を集計し、**全ティア（`Dense INT8 / srdt5b-A / srdt4b / srdt3b`）共通** で以下を適用する：
+### 1.3 活性化統計取得・共通前処理（v2：A 側平均引き・白色化の廃止）・ブロック LDLQ 手順
+順序固定 FP64（`sum64` / `sum64_rows`）規約のもとで各ストリームの 2 次モーメント $H_I = \mathbb{E}[X^\top X]$ を集計する。**v2 フォーマット仕様では、キャリブレーション分布へ過適合しやすい A 側統計依存の前処理（平均引き $\mu / \mathrm{mean\_bias}$ および $\sqrt{\sigma}$ 白色化 $D$）を全面廃止（`--no-whitening`）** し、**全ティア（`Dense INT8 / srdt5b-A / srdt4b`）共通** で以下のみを適用する：
 
-1. **平均引き ($\mu$)**：入力側から $\mu$ を引き、補正バイアス $\mathrm{mean\_bias} = \mu^\top W$ をオフライン事前計算する。
-2. **死んだチャネル保護付き $\sqrt{\sigma}$ 白色化**：
-   $$\sigma_{\mathrm{med}} = \max\bigl(\mathrm{median}(\sigma),\ 10^{-4}\bigr), \quad \sigma_{\mathrm{floor}} = \max\bigl(0.05 \cdot \sigma_{\mathrm{med}},\ 10^{-4}\bigr), \quad d_k = \sqrt{\frac{\max(\sigma_k,\ \sigma_{\mathrm{floor}})}{\sigma_{\mathrm{med}}}}$$
-   - `hadamard_rms_scale = False` の純粋符号 `su[k] ∈ {-1, +1}` へ `su_whitened[k] = su[k] / d_k` を合成して格納型（FP16 / FP32）へ丸め、**丸め後の実効値の逆数**を重み側（$D W$）へ吸収する。
-3. **両側ブロック Hadamard 回転 `(had_k = 128, had_n = 32)`**：`K_shard = 320` 等の TP 分割時は `had_k = 64` へフォールバック。
-4. **A8 活性量子化ポリシー**：FWHT128 通過後は純粋 `amax / 127.0f` を既定とする（$\alpha^* \approx 4.4\sigma > \text{amax}\approx 3.0\sigma$ のため RMS クリッピングは不要）。
+1. **純粋符号回転のみ（`mu = 0`, `mean_bias = 0`, `d_eff = 1`）**：`su[k] ∈ {-1, +1}`（決定論的符号ベクトル）、重み前処理なし（$W_{\mathrm{pre}} = W$）、入力側スケーリング・バイアス補正ゼロ。
+2. **両側ブロック Hadamard 回転 `(had_k = 128, had_n = 32)`**：`K_shard = 320` 等の TP 分割時は `had_k = 64` へフォールバック。
+3. **A8 活性量子化ポリシー**：FWHT128 通過後は純粋 `amax / 127.0f` を既定とする（$\alpha^* \approx 4.4\sigma > \text{amax}\approx 3.0\sigma$ のため RMS クリッピングは不要）。
+4. **純 4-bit+ プリセット（`4.18 bpw` 帯での `SRDT-3b` 廃止）**：`4.0〜4.2 bpw` 帯では `SRDT-3b` 層を 0 にし、`srdt4b / srdt4b_1d / srdt4b_1d12m / srdt4b_1d20m / srdt5b_2d / dense_i8` のみの純 4-bit+ 対決構成とする（`self_attn.o_proj` は常に `srdt5b_2d` 以上を維持）。
 5. **ブロック LDLQ（`N` 方向 Wave32 `32×32` タイル＋32 列 Block-LDLQ）**：
-   - 白色化・回転済み入力 Hessian $H_{\mathrm{rot}}$ の 32 列ブロック LDL 分解を行い（同一入力ストリーム間でキャッシュ共有）、逆順 32 列ブロック単位で誤差伝播しつつ各 `32×32` タイルを `N`（出力行）方向に `v = 16` トレリス量子化する。
+   - 回転済み入力 Hessian $H_{\mathrm{rot}}$ の 32 列ブロック LDL 分解を行い（同一入力ストリーム間でキャッシュ共有）、逆順 32 列ブロック単位で誤差伝播しつつ各 `32×32` タイルを `N`（出力行）方向に `v = 16` トレリス量子化する。
    - ※低ビット Mode A で K 方向タイルを使う場合のみ `16×16` タイル（`T = 256`）＋16 列 LDLQ＋`b_seed = 5` を用いる。
 
 ---

@@ -2,28 +2,31 @@
 name: srdt-bit-allocation
 description: >-
   End-to-end SRD-Trellis dynamic bit-allocation, PTQ report auditing, incremental
-  module-level re-quantization (v1 -> v2 -> v3), and 1M-token production PTQ +
-  optional lightweight 1F1B QAD workflow. Activate when the user asks to quantize
-  a model with SRD-Trellis, optimize or audit bit allocation across layers,
-  rebalance a quantization plan, or rebuild a production PTQ checkpoint.
+  module-level re-quantization (4 rounds on ExLlamaV3 128k x 4), and 1M-token
+  sidecar_v7 + Japanese QA QAD with 128k OOD early stopping. Activate when the
+  user asks to quantize a model with SRD-Trellis, optimize or audit bit allocation
+  across layers, rebalance a quantization plan, or rebuild a production PTQ checkpoint.
 ---
 
-# SRD-Trellis Dynamic Bit-Allocation & Iterative Audit Workflow
+# SRD-Trellis Dynamic Bit-Allocation & Anti-Overfitting Audit Workflow (v2)
 
-Use this runbook whenever quantizing a model with `src/srdt/` or refining a per-module 3-band bit-allocation plan (`dense_i8`, `srdt5b_2d`, `srdt4b_1d20m`, `srdt4b_1d12m`, `srdt4b_1d`, `srdt3b_2d20m`, `srdt3b_1d15m`).
+Use this runbook whenever quantizing a model with `src/srdt/` or refining a per-module 3-band bit-allocation plan (`dense_i8`, `srdt5b_2d`, `srdt4b_1d20m`, `srdt4b_1d12m`, `srdt4b_1d`, `srdt4b`).
 
 Detailed design rationale and Muse-Glimmer-1.5-30B empirical logs live in [docs/weight/srd_process.md](../../../docs/weight/srd_process.md).
 
-## Hard Hardware & Numeric Rules
+## Hard Format, Anti-Overfitting, Hardware & Numeric Rules
 
-1. **Always exclude integrated GPU 4 on 4×R9700 hosts**: pass `HIP_VISIBLE_DEVICES=0,1,2,3` (never let ROCm touch `cuda:4`).
-2. **Always set `PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256`** and keep `12/14/14/12` layer sharding (extra VRAM headroom on GPU 0 for `embed_tokens` and GPU 3 for `lm_head`).
-3. **Ordered FP64 contract (`AGENTS.md`)**: use `srdt.numeric.sum64` / `sum64_rows` for every floating-point metric or bitrate aggregation. Never use `Tensor.sum()` / `.mean()` for float reductions.
-4. **Never touch `docs/design/quant_math_reference.py`**.
+1. **NO A-side activation mean subtraction (`mu` / `mean_bias`) or `√σ` whitening (`d_eff`)**: always pass `--no-whitening`. A-side whitening overfits to the calibration activation distribution and degrades neutral OOD KLD; use pure sign rotation `su ∈ {-1, +1}` + `H128/H32` + `E[X^T X]` Hessian.
+2. **Pure 4-bit+ vs 4-bit+ (`--no-3b`) at `4.18 bpw`**: do not mix `SRDT-3b` layers when targeting `4.0–4.2 bpw`; use `srdt4b`+ (`srdt4b`, `srdt4b_1d`, `srdt4b_1d12m`, `srdt4b_1d20m`, `srdt5b_2d`, `dense_i8`) and **never downgrade `self_attn.o_proj` below `srdt5b_2d`**.
+3. **Strict OOD Separation**:
+   - **Selection OOD (`ood_select_teachers.pt`)**: `wikitext2_val`, `gsm8k_dev`, `mbpp_val`, `dolly_ja_val` — used ONLY for Step 3 rebalance selection and Step 5 QAD early stopping (**Primary metric: Full-Vocab KLD, Secondary metric: Top-1**).
+   - **Final Holdout OOD (`ood_final_teachers.pt`)**: `wikitext2_test`, `gsm8k_test`, `humaneval_test`, `dolly_ja_test` — **NEVER touched during PTQ/rebalance/QAD**; evaluated once after quantization is 100% finalized.
+4. **Always exclude integrated GPU 4 on 4×R9700 hosts**: pass `HIP_VISIBLE_DEVICES=0,1,2,3` and `PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256` with `12/14/14/12` layer sharding.
+5. **Ordered FP64 contract (`AGENTS.md`)**: use `srdt.numeric.sum64` / `sum64_rows` for every floating-point metric or bitrate aggregation. Never touch `docs/design/quant_math_reference.py`.
 
 ---
 
-## 5-Step Procedure
+## 5-Step Procedure (v2 Anti-Overfitting Spec)
 
 ### Step 1: Full-Layer W4A8 Sensitivity Scan
 
@@ -35,115 +38,72 @@ HIP_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=src python scripts/scan_srdt_allocate.py 
   --out-dir <SCAN_DIR>
 ```
 
-Verify `<SCAN_DIR>/srdt_full_layer_scan.json` covers 100% of text linear modules (`n_modules == n_layers * mods_per_layer`).
+### Step 2: Initial Pure-4b+ Dynamic Allocation Plan (`v1`)
 
-### Step 2: Initial Dynamic Allocation Plan (`v1`)
+Generate the 2-level Lagrangian plan for the target bitrate (e.g., `4.18 bpw`) with `0` `3b` layers (`no_3b=True`, `no_whitening=True`), ensuring `v_proj / k_proj` are predominantly `dense_i8`, `o_proj >= srdt5b_2d`, and all MLPs are `srdt4b` or higher.
 
-Generate the 2-level Lagrangian plan for the target bitrate (e.g., `4.18 bpw`):
+### Step 3: ExLlamaV3-Matched `128k × 4` Split PTQ & 4-Round OOD-Guided Rebalance
 
-```bash
-PYTHONPATH=src python scripts/scan_srdt_allocate.py \
-  --scan-json <SCAN_DIR>/srdt_full_layer_scan.json \
-  --target-bpw <TARGET_BPW> \
-  --out-plan <SCAN_DIR>/srdt_plan_v1.json
-```
-
-**Pre-flight sanity check on `v1` before burning GPU time**:
-- `v_proj` / `k_proj` (tiny KV projections) should be predominantly `dense_i8`.
-- Note any `Dense 0%` `srdt3b` assignments, final-layer (`L_last`) `3b` MLPs, or high-kurtosis `o_proj` (`rot_kurtosis >= 3.5`) — Step 3 audit will verify them on real full-model activations.
-
-### Step 3: Fast Pre-PTQ Calibration (`131,072 tokens`) + Real A8 E2E Audit
-
-Run the initial full-layer pre-PTQ with **`131,072 tokens` (`--cal-seqs 128 --cal-batch-size 4`)** and `--skip-qad`:
+Match ExLlamaV3's exact `512k`-token calibration corpus (`datasets/exl3_standard_512k/exl3_standard_512k.u32`) to eliminate corpus bias, split into **4 blocks of `128k` tokens (`--cal-offset 0 / 128 / 256 / 384`, `--cal-seqs 128`)**, and run **4 rebalance rounds (`r0 → r1 → r2 → r3 → r4`)**:
 
 ```bash
+# Example Round k on Block k (offset = (k % 4) * 128, 128k tokens)
 HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
 PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
-  --plan-json <SCAN_DIR>/srdt_plan_v1.json \
-  --out-dir <RUN_DIR_V1> \
-  --cal-seqs 128 --cal-batch-size 4 --propagate-quant --skip-qad
+  --plan-json <SCAN_DIR>/srdt_plan_no3b_v<k>.json \
+  --out-dir <RUN_DIR_RK> \
+  --corpus-path datasets/exl3_standard_512k/exl3_standard_512k.u32 \
+  --cal-offset <OFFSET> --cal-seqs 128 --cal-batch-size 4 \
+  --propagate-quant --no-whitening --skip-qad --skip-legacy-eval \
+  --eval-ood-teachers research/results/ood_eval_cache/ood_select_teachers.pt
 ```
 
-**Why `131,072 tokens` (not `16,384`)**:
-- `16,384 tokens` is barely equal to `mlp.down_proj`'s input dimension (`K = 15,360` / `19,968`), causing ~6 dB Hessian overfitting and distorted per-module difficulty profiles.
-- `131,072 tokens` (`128 × 1,024`, 2 full stratified 64-seq blocks, `N/D ≈ 6.6–8.5×`) yields a full-rank Hessian whose per-module H-OutSQNR / difficulty profile closely tracks 512k–1M runs at ~1/8 the capture overhead.
-
-After Step 3 completes, run the audit script to diagnose bottlenecks and safe donor pools:
+After **every round**, audit and rebalance using `--no-3b`:
 
 ```bash
 PYTHONPATH=src python .agents/skills/srdt-bit-allocation/scripts/audit_and_rebalance.py \
-  --report <RUN_DIR_V1>/srdt_418_report.json \
-  --scan <SCAN_DIR>/srdt_full_layer_scan.json
-```
-
-#### Audit Rules (Verified on Muse-Glimmer-1.5-30B `v1 -> v2 -> v3`)
-
-Apply these rules in priority order while keeping `actual_bpw <= target_bpw`:
-
-1. **Rescue outlier `o_proj` bottlenecks (`dense_i8`)**:
-   - Any `self_attn.o_proj` with `h_sqnr_db < 29.0`, OR `w_sqnr_db < 22.0`, OR (`h_sqnr_db < 30.0` AND top-tier `delta_kld >= 0.0025`).
-   - Cost is tiny (`~0.0032 bpw` per `o_proj` on 30B) for `+15 to +22 dB` gain.
-2. **Protect final-layer (`L_last`) and near-output (`L_last-3..L_last`) MLPs**:
-   - Never leave `L_last` MLPs in `3b`; promote `L_last` MLP (`gate/up/down`) to at least `srdt4b_1d`.
-   - Lift late `L_last-3..L_last-1` `mlp.up_proj` out of `3b` (`< 24 dB`) to `srdt4b_1d` as budget permits.
-3. **Eliminate `Dense 0%` `srdt3b` and upgrade remaining `3b` to `srdt3b_2d20m`**:
-   - Promote all `srdt3b` (`3.00 bpw`, `Dense 0%`) to `srdt4b_1d` (or at minimum `srdt3b_2d20m`).
-   - Upgrade remaining `srdt3b_1d15m` (`1% Dense`) to Stage-1b optimal **`srdt3b_2d20m`** (`2% Dense + 20% 4b = 3.30 bpw`) to suppress long-context (`val16k`) outlier variance.
-4. **Select Donors Using BOTH Local `H-OutSQNR` AND Global `delta_kld` (CRITICAL TRAP)**:
-   - **Never cut donors by local `H-OutSQNR` alone!** Early layers (`L00–L05`) can show `H-OutSQNR = 45–55 dB` locally yet rank #1 in global `delta_kld` because perturbations amplify across 50 downstream layers and long-context KV states (`val16k`).
-   - **Protect Top-10 global `delta_kld` modules** (never drop them below `srdt4b_1d20m` / `srdt5b_2d`).
-   - **Never cut high-`delta_kld` early `self_attn.q_proj` / `gate_proj`** (`dKLD >= 0.0020` has ~25× higher KLD/bit sensitivity than late MLPs).
-   - **Safe Donor Pools**:
-     - Overspent `srdt5b_2d` MLPs with `H-OutSQNR >= 36 dB` AND NOT in global Top-10 `dKLD` → `srdt4b_1d20m` (`4.24`) or `srdt4b_1d12m` (`4.16`) or `srdt4b_1d` (`4.04` only if `H >= 48 dB` and not #1 `dKLD`).
-     - Low-`dKLD` mid/late `srdt5b_2d` `self_attn.q_proj` / `gate_proj` (`dKLD <= 0.0015`, `H >= 37.5 dB`) → `srdt4b_1d20m` (`4.24`).
-
-### Step 4: Iterative Audit → Rebalance → Incremental Diff Re-Quantization Loop (`2–3` Rounds: `v1 → v2 → v3 [→ v4]`)
-
-Repeat the following audit-and-rebalance loop **2 to 3 times** (`k = 1 → 2 → 3 [→ 4]`) until the stopping criteria are met:
-
-1. **Generate the next rebalanced plan (`v_{k+1}`)** using [scripts/audit_and_rebalance.py](./scripts/audit_and_rebalance.py) (and inspect its proposed swaps against the 4 audit rules above):
-
-```bash
-PYTHONPATH=src python .agents/skills/srdt-bit-allocation/scripts/audit_and_rebalance.py \
-  --report <RUN_DIR_VK>/srdt_418_report.json \
+  --report <RUN_DIR_RK>/srdt_418_report.json \
   --scan <SCAN_DIR>/srdt_full_layer_scan.json \
-  --plan <SCAN_DIR>/srdt_plan_v<k>.json \
-  --target-bpw <TARGET_BPW> \
-  --out-plan <SCAN_DIR>/srdt_plan_v<k+1>.json
+  --plan <SCAN_DIR>/srdt_plan_no3b_v<k>.json \
+  --target-bpw <TARGET_BPW> --no-3b \
+  --out-plan <SCAN_DIR>/srdt_plan_no3b_v<k+1>.json
 ```
 
-2. **Re-quantize only changed modules** via `--reuse-layers-dir <RUN_DIR_VK>/layers`, keeping **`--cal-seqs 128 --cal-batch-size 4 --propagate-quant`** identical to Step 3 so reused layers and newly quantized layers share the exact same quantized activation distribution (unchanged layers are symlinked and propagate `cal_h` in ~4s/layer; unchanged streams skip Gram/LDL):
+#### Audit & Selection Rules
+1. **Rescue outlier `o_proj` bottlenecks (`dense_i8`)**: `h_sqnr_db < 29.0`, or `w_sqnr_db < 22.0`, or (`h_sqnr_db < 30.0` & `delta_kld >= 0.0025`). **Never downgrade `o_proj` below `srdt5b_2d`**.
+2. **Promote weak `Dense-0%` `srdt4b` MLPs** (especially `L_last` or `H < 29.0 dB`) → `srdt4b_1d` / `srdt4b_1d20m`.
+3. **Protect Global Top-10 `delta_kld` modules**; fund upgrades from safe `rank > 10` overspent `5b` MLPs, low-`dKLD` `5b` `q/gate`, or safe high-`H` (`>= 33 dB`, `rank > 80`) `4b_1d → srdt4b` MLPs.
+4. **Selection Gate**: select the best plan `v_best` across all rounds strictly by **`ood_select` Full-Vocab KLD (primary) + Top-1 (secondary)** (never touch `ood_final`).
+
+### Step 4: Full `512k` ExLlamaV3 Production PTQ Bake (`v_best`)
+
+Bake `v_best` cleanly from scratch on the **full `512k`-token ExLlamaV3 corpus** (`--cal-offset 0 --cal-seqs 512 --propagate-quant --no-whitening`) so PTQ calibration matches `EXL3-INT8-4bpw` 1:1:
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
 PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
-  --plan-json <SCAN_DIR>/srdt_plan_v<k+1>.json \
-  --out-dir <RUN_DIR_VK1> \
-  --reuse-layers-dir <RUN_DIR_VK>/layers \
-  --cal-seqs 128 --cal-batch-size 4 --propagate-quant --skip-qad
+  --plan-json <SCAN_DIR>/srdt_plan_no3b_v_best.json \
+  --out-dir <PROD_DIR> \
+  --corpus-path datasets/exl3_standard_512k/exl3_standard_512k.u32 \
+  --cal-offset 0 --cal-seqs 512 --cal-batch-size 4 \
+  --propagate-quant --no-whitening --skip-qad --skip-legacy-eval \
+  --eval-ood-teachers research/results/ood_eval_cache/ood_select_teachers.pt
 ```
 
-3. **Evaluate & Decide Whether to Iterate Again**:
-   - Confirm `actual_bpw <= target_bpw` and compare Real A8 `test` & `val16k` KLD / Top-1 / PPL against `v_k`.
-   - Re-run `audit_and_rebalance.py` on `<RUN_DIR_VK1>/srdt_418_report.json`.
-   - **Stop and lock `v_final` for Step 5** when either:
-     - All 6 audit violation buckets hit `0` (and no single-layer outlier cliff remains), **OR**
-     - Both `test` and `val16k` KLD improvements saturate (`< 1–2%` delta), **OR**
-     - 3 rebalance rounds (`v1 → v2 → v3 → v4`) have completed (pick the best `v*` on `test` + `val16k`).
-   - *Tip*: If a rebalance modifies an early layer (e.g., `L00–L12`), Step 5's full 1M-token rebuild automatically re-propagates all downstream layers cleanly from scratch.
+### Step 5: `1M`-Token `sidecar_v7 + ja-QA` QAD with `128k` OOD Early Stopping & Final Holdout Eval
 
-### Step 5: Final Production `1M`-Token PTQ (+ Optional Lightweight 1F1B QAD)
-
-Once the allocation plan (`v_final`) is locked, rebuild all layers from scratch with **`1,048,576 tokens` (`--cal-seqs 1024 --cal-batch-size 4`) + EXL3-style quantized Real-A8 inter-layer error propagation (`--propagate-quant`)**:
+Run Phase 3 QAD (payloads 100% frozen; only `row_scale_delta`, `sv_delta`, and `RMSNorm` trainable — NO `su_delta` or `mean_bias`) on **1M tokens (`1,048,576 tok`)** of `sidecar_v7 + Japanese QA` ONLY (`research/results/qad_1m_sidecar_jaqa_teachers/`), checking `ood_select` every **`128k` tokens (`--eval-every 4`)** with **`--qad-early-stop`**:
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
 PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
-  --plan-json <SCAN_DIR>/srdt_plan_v_final.json \
-  --out-dir <RUN_DIR_PROD_1M> \
-  --cal-seqs 1024 --cal-batch-size 4 --propagate-quant --skip-qad
+  --plan-json <SCAN_DIR>/srdt_plan_no3b_v_best.json \
+  --out-dir <PROD_DIR> \
+  --propagate-quant --no-whitening --skip-legacy-eval \
+  --teacher-shards research/results/qad_1m_sidecar_jaqa_teachers \
+  --qad-steps 32 --eval-every 4 --qad-early-stop \
+  --eval-ood-teachers research/results/ood_eval_cache/ood_select_teachers.pt
 ```
 
-**Verification Gate**:
-- Compare `<RUN_DIR_PROD_1M>/srdt_418_report.json` against BF16 and any reference baseline (e.g., `scripts/eval_exl3_int8_4bpw.py`) on identical `eval_teachers.pt` (`test` & `val16k`, ordered FP64 `sum64`).
-- If further KLD reduction is desired (zero inference overhead, payloads 100% frozen), re-run the same command **without `--skip-qad`** (`--qad-steps 64 --eval-every 16`) — it automatically loads all 52 cached quantized layers from `<RUN_DIR_PROD_1M>/layers/` in ~15 seconds and runs Phase 3 4-GPU 1F1B QAD directly.
+- If `ood_select` KLD begins worsening (overfitting), QAD **immediately stops** and retains the best checkpoint (including Step 0 pure PTQ if QAD never improves `ood_select`).
+- **Final Unbiased Gate**: only after quantization is 100% complete, evaluate the final model vs `EXL3-INT8-4bpw` on the untouched **`ood_final_teachers.pt`** holdout set.

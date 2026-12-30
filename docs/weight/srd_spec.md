@@ -162,31 +162,23 @@ GPU 本番では §2.1 の LDS `Tp` を用いるが、完全 0 B LUT / CPU 移�
 
 任意の入力チャネルバランシング `s_in[K]`（`float32`、既定クリップ `[0.25, 4.0]`）をサポート。
 
-### 4.2 活性化前処理（平均引き・$\sqrt{\sigma}$ 白色化）・両側 Hadamard 回転・A8 ポリシー
+### 4.2 両側 Hadamard 回転・A8 ポリシー（v2：A 側平均引き・$\sqrt{\sigma}$ 白色化の廃止）
 
-正規化 Sylvester Hadamard 行列 $H_n$（$H_n^\top = H_n, H_n^2 = I$）と共通前処理（`use_act_whitening=True`）の変換式：
+正規化 Sylvester Hadamard 行列 $H_n$（$H_n^\top = H_n, H_n^2 = I$）による v2 標準変換式（`use_act_whitening=False` 既定）：
 
 $$
-Y = \Bigl((X - \mathbf{1}\mu^\top) D^{-1} H_K^\top \cdot (H_K D W H_N)\Bigr) H_N^\top + \mathbf{1}(\mu^\top W)
+Y = \Bigl((X \odot s_u) H_K^\top \cdot \bigl(H_K (s_u^\top \odot W \odot s_v) H_N\bigr)\Bigr) H_N^\top \odot s_v
 $$
 
-- **平均引き（$\mu$）**：入力から $\mu$ をオンライン減算し、$\mathrm{mean\_bias} = \mu^\top W$ を Epilogue 末尾（`had_n`・`sv` の後）にバイアス加算（追加 GEMM ゼロ）。
-- **$\sqrt{\sigma}$ 白色化（死んだチャネル保護クランプ必須）**：
-  $$
-  \sigma_{\mathrm{med}} = \max\bigl(\mathrm{median}(\sigma),\ 10^{-4}\bigr), \quad
-  \sigma_{\mathrm{floor}} = \max\bigl(0.05 \cdot \sigma_{\mathrm{med}},\ 10^{-4}\bigr), \quad
-  d_k = \sqrt{\frac{\max(\sigma_k,\ \sigma_{\mathrm{floor}})}{\sigma_{\mathrm{med}}}}
-  $$
-  純粋符号 `su[k] ∈ {-1, +1}` へ `su_whitened[k] = su[k] / d_k` を合成して格納型（FP16 / FP32）へ丸め、**丸め後の実効値の逆数**を重み側 $DW$ へ吸収する。
+- **平均引き（$\mu$ / $\mathrm{mean\_bias}$）および $\sqrt{\sigma}$ 白色化（$D$）の廃止**：A 側活性化統計（$\mu, \sigma$）はキャリブレーションコーパスへ即座に過適合し、中立 OOD 4 領域の KLD を約 `+28%` 悪化させることが実測で確認されたため、**v2 仕様では全面廃止**する（純粋符号 `su[k] ∈ {-1, +1}` のみ、`mu = 0`, `mean_bias = 0`, `d_eff = 1`）。レガシー `srd_v1` 互換時のみ `use_act_whitening=True` を残す。
 - **許容 `(had_k, had_n)` ペア（7 種）**：`(128, 128)`, `(128, 64)`, `(128, 32)`, `(128, 16)`, `(64, 64)`, `(64, 32)`, `(64, 16)`（`K_shard=320` 時は `had_k=64`）。
 - **決定論的符号ベクトル**：SHA-256 カウンタ PRNG（プレフィックス `srd_hadamard_v1:{seed}:{tag}:`、LSB 順）。
 - **A8 活性化量子化ポリシー**：FWHT128 通過後のガウス活性化（`amax ≈ 3.0σ`）に対する INT8（`[-127, +127]`）の MSE 最適クリップ点は $\alpha^* \approx 4.3\text{–}4.5\sigma > 3.0\sigma$ のため、**RMS クリッピングは行わず純粋 `amax / 127.0f` を既定とする**。
-- **推論演算順**：
-  1. 入力バランシング／平均引き：$x_{\mathrm{bal}} = (x - \mu) \oslash s_{\mathrm{in}}$
-  2. 入力回転（`had_k > 1`）：$x' = (x_{\mathrm{bal}} \odot s_u) H_K^\top$ → A8 量子化（`amax / 127.0f`）
-  3. 量子化線形積：$y_{\mathrm{rot}} = x' \hat{W}_{\mathrm{rot}}^\top$（Dense INT8 → 中位トレリス → ベーストレリスの 3 帯域）
-  4. 出力逆回転（`had_n > 1`）：$y_{\mathrm{perm}} = (y_{\mathrm{rot}} H_N) \odot s_v$
-  5. 行順復元・バイアス加算：$y = y_{\mathrm{perm}}[:, \mathrm{inv\_row\_perm}] + \mathrm{mean\_bias} + b$
+- **推論演算順（v2 標準）**：
+  1. 入力回転（`had_k > 1`）：$x' = (x \odot s_u) H_K^\top$ → A8 量子化（`amax / 127.0f`）
+  2. 量子化線形積：$y_{\mathrm{rot}} = x' \hat{W}_{\mathrm{rot}}^\top$（Dense INT8 → 中位トレリス → ベーストレリスの 3 帯域）
+  3. 出力逆回転（`had_n > 1`）：$y_{\mathrm{perm}} = (y_{\mathrm{rot}} H_N) \odot s_v$
+  4. 行順復元・元バイアス加算：$y = y_{\mathrm{perm}}[:, \mathrm{inv\_row\_perm}] + b$
 
 ### 4.3 3-Band N-banding（出力感度別 3 帯域分割）
 
@@ -314,7 +306,8 @@ $$
 2. **RDNA 4 GPU での完全 0-LUT 強制 → 棄却（16 KiB 固定 `Tp[4096]` を採用）**：0-LUT は SIMD gather が遅い CPU 向けの利点。RDNA 4 では 64 KiB LDS の 1/4 に固定 `Tp[4096]` を常駐させることで SFU/FP ゼロの **`2.25 inst/w`・`514 GB/s`** と `ZTCQ Prod` 超え精度を両立できる。
 3. **`srdt5b-A` での小スケール `s = 0.0250` → 棄却（`s = 0.0320, sp = 0.96` 共有確定）**：1,024 重みの小サンプルでは `29.57 dB` に見えたが、`131,072` 重みでは最大値 `126 × 0.025 = 3.15σ` の裾クリップにより `28.25 dB` へ急落。INT8 で `±4.0σ` を無クリップ表現するには `s ≥ 0.0315σ` が物理的に必須であり、`s = 0.0320, sp = 0.96` なら `srdt4b` (`23.55 dB`, 劣化 `0.00 dB`) と `srdt5b-A` (`29.20 dB`) が同一 16 KiB テーブルを完全共有できる。
 4. **全層一様の下位行 `3b` 混合による `3.80 bpw` 化 → 棄却（層別・モジュール別動的配分へ切替）**：回転・白色化後の同一層内下位行は平均の 50〜70% の感度が残るため一様 3b 混合は `-2.0〜-3.1 dB` 落ちる。一方、**層・モジュール間では最大 265 倍の感度差がある**ため、後半易層（`L36–L51` MLP）のみを 3b 化する動的配分なら `3.95 bpw` で `EXL3-INT8-4bpw` (`4.18 bpw`) を逆転できる。
-5. **その他の棄却案**：
+5. **A 側活性化平均引き（$\mu$）・$\sqrt{\sigma}$ 白色化（$D$）の既定化 → 廃止**：キャリブレーション分布へ過適合し、中立 OOD 4 領域（WikiText-2 / GSM8K / HumanEval / Dolly-JA）で `EXL3-INT8-4bpw` に対し `+28.1%` KLD 劣化の原因となったため v2 で全面廃止。
+6. **その他の棄却案**：
    - 単純 2D 10-bit VQ (`1024` エントリ、トレリスなし：`25.05 dB` に留まり 4 dB の整形損) / 2D 極座標 / 独立ハッシュ / 均一グリッド
    - 512 B 小 LDS `Φ⁻¹` LUT at `R=4.0`（`3.10σ` 裾クリップで `0.88 dB` 劣化）
    - Mode A 24-bit `R=4.0`（`0.76 dB` かつ 256-way min-plus が重い → `srdt4b` SWAR で全面代替）
