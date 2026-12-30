@@ -97,9 +97,13 @@ def load_srd3b_lib(rebuild: bool = False) -> ctypes.CDLL:
     lib.srd3b_encode_exact_launch.restype = I
     lib.srd3b_encode_exact_launch.argtypes = [P, P, I, I, P, P, P]
     lib.srd3b_quantize_act_k128_launch.restype = I
-    lib.srd3b_quantize_act_k128_launch.argtypes = [P, P, P, ctypes.c_float, P, P, P, P, I, I]
+    lib.srd3b_quantize_act_k128_launch.argtypes = [
+        P, P, P, ctypes.c_float, ctypes.c_float, ctypes.c_float, P, P, P, P, I, I
+    ]
     lib.srd3b_quantize_act_k64_launch.restype = I
-    lib.srd3b_quantize_act_k64_launch.argtypes = [P, P, P, ctypes.c_float, P, P, P, P, I, I]
+    lib.srd3b_quantize_act_k64_launch.argtypes = [
+        P, P, P, ctypes.c_float, ctypes.c_float, ctypes.c_float, P, P, P, P, I, I
+    ]
     _LIB3B_CACHE[key] = lib
     return lib
 
@@ -622,10 +626,16 @@ def quantize_activations_k128_gpu(
     mu: Optional[Any] = None,
     su_whitened: Optional[Any] = None,
     clip_ratio_a4: float = 1.0,
+    rms_alpha_a4: Optional[float] = 2.7,
+    rms_alpha_a8: Optional[float] = 0.0,
     also_a8: bool = False,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Tuple[Any, ...]:
-    """Run true 1-pass GPU ``Mean-sub -> sqrt(sigma) -> had_k=128 FWHT -> group K=128 A4(/A8)``."""
+    """Run true 1-pass GPU ``Mean-sub -> sqrt(sigma) -> had_k=128 FWHT -> group K=128 A4(/A8)``.
+
+    Uses RMS + ``amax`` guard for A4 by default (``bound4 = min(rms * rms_alpha_a4, amax)``)
+    and pure ``amax`` scaling for A8 (``rms_alpha_a8=0.0``; pass ``> 0`` to opt in).
+    """
     import torch
 
     if X.ndim != 2 or int(X.shape[1]) % 128 != 0:
@@ -645,13 +655,16 @@ def quantize_activations_k128_gpu(
     a8_ptr = out_a8.data_ptr() if out_a8 is not None else 0
     s8_ptr = out_s8.data_ptr() if out_s8 is not None else 0
 
+    ra4 = 0.0 if rms_alpha_a4 is None else float(rms_alpha_a4)
+    ra8 = 0.0 if rms_alpha_a8 is None else float(rms_alpha_a8)
+
     if lib is None:
         lib = load_srd3b_lib()
     torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_quantize_act_k128_launch(
-                X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4),
+                X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4), ra4, ra8,
                 out_a4.data_ptr(), out_s4.data_ptr(), a8_ptr, s8_ptr, M, K,
             )
     if rc != 0:
@@ -668,12 +681,15 @@ def quantize_activations_k64_gpu(
     mu: Optional[Any] = None,
     su_whitened: Optional[Any] = None,
     clip_ratio_a4: float = 1.0,
+    rms_alpha_a4: Optional[float] = 2.7,
+    rms_alpha_a8: Optional[float] = 0.0,
     also_a8: bool = False,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Tuple[Any, ...]:
     """Run true 1-pass GPU ``Mean-sub -> sqrt(sigma) -> had_k=64 FWHT -> group K=64 A4(/A8)``.
 
     Supports ``K % 64 == 0`` (e.g. ``K_shard = 320`` from a 1:1 TP=2 split of ``K = 640``).
+    Uses RMS + ``amax`` guard for A4 by default and pure ``amax`` scaling for A8 (``rms_alpha_a8=0.0``).
     """
     import torch
 
@@ -694,13 +710,16 @@ def quantize_activations_k64_gpu(
     a8_ptr = out_a8.data_ptr() if out_a8 is not None else 0
     s8_ptr = out_s8.data_ptr() if out_s8 is not None else 0
 
+    ra4 = 0.0 if rms_alpha_a4 is None else float(rms_alpha_a4)
+    ra8 = 0.0 if rms_alpha_a8 is None else float(rms_alpha_a8)
+
     if lib is None:
         lib = load_srd3b_lib()
     torch.cuda.synchronize(dev)
     with _HIP3B_LOCK:
         with torch.cuda.device(dev):
             rc = lib.srd3b_quantize_act_k64_launch(
-                X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4),
+                X_c.data_ptr(), mu_ptr, su_ptr, float(clip_ratio_a4), ra4, ra8,
                 out_a4.data_ptr(), out_s4.data_ptr(), a8_ptr, s8_ptr, M, K,
             )
     if rc != 0:
@@ -718,6 +737,8 @@ def quantize_activations_gpu(
     mu: Optional[Any] = None,
     su_whitened: Optional[Any] = None,
     clip_ratio_a4: float = 1.0,
+    rms_alpha_a4: Optional[float] = 2.7,
+    rms_alpha_a8: Optional[float] = 0.0,
     also_a8: bool = False,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Tuple[Any, ...]:
@@ -725,11 +746,13 @@ def quantize_activations_gpu(
     gk = int(group_k)
     if gk == 128:
         return quantize_activations_k128_gpu(
-            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4, also_a8=also_a8, lib=lib
+            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4,
+            rms_alpha_a4=rms_alpha_a4, rms_alpha_a8=rms_alpha_a8, also_a8=also_a8, lib=lib,
         )
     if gk == 64:
         return quantize_activations_k64_gpu(
-            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4, also_a8=also_a8, lib=lib
+            X, mu=mu, su_whitened=su_whitened, clip_ratio_a4=clip_ratio_a4,
+            rms_alpha_a4=rms_alpha_a4, rms_alpha_a8=rms_alpha_a8, also_a8=also_a8, lib=lib,
         )
     raise ValueError(f"Unsupported group_k={group_k}; expected 64 or 128")
 
@@ -1209,6 +1232,8 @@ def forward_srd3b_w4a4_gpu(
     t_nibble_u16: np.ndarray,
     *,
     clip_ratio_a4: float = 0.85,
+    rms_alpha_a4: Optional[float] = 2.7,
+    rms_alpha_a8: Optional[float] = 0.0,
     lib: Optional[ctypes.CDLL] = None,
 ) -> Any:
     """Execute end-to-end W4A4 (SRD-3b i4 + Dense INT8 W8A8) forward on GPU.
@@ -1244,7 +1269,7 @@ def forward_srd3b_w4a4_gpu(
 
     A4_d, sA4_d, *rest = quantize_activations_gpu(
         X_pad, group_k=group_k, mu=mu_d, su_whitened=su_d, clip_ratio_a4=clip_ratio_a4,
-        also_a8=has_dense, lib=lib,
+        rms_alpha_a4=rms_alpha_a4, rms_alpha_a8=rms_alpha_a8, also_a8=has_dense, lib=lib,
     )
     A8_d, sA8_d = (rest[0], rest[1]) if has_dense else (None, None)
 

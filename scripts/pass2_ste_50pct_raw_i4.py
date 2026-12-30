@@ -444,7 +444,10 @@ class RawInt4FullSTELinear(nn.Module):
         self.sv_delta = nn.Parameter(torch.zeros_like(sv_init))
         self.mean_bias = nn.Parameter(torch.from_numpy(init_rec["mean_bias"].astype(np.float32)).to(device=device))
 
-        p = max(min((init_clip_a4 - 0.65) / 0.35, 0.99), 0.01)
+        self.rms_alpha_a8: float = 0.0
+        # Default init RMS alpha = 2.7 in [1.8, 4.5] (RMS + amax guard)
+        init_rms_a4 = 2.7 if init_clip_a4 <= 1.2 else float(init_clip_a4)
+        p = max(min((init_rms_a4 - 1.8) / 2.7, 0.99), 0.01)
         self.clip_logit = nn.Parameter(torch.tensor(math.log(p / (1.0 - p)), dtype=torch.float32, device=device))
 
         # Flag: when True, round scales/su/sv to FP16 during forward (exact production eval)
@@ -462,7 +465,7 @@ class RawInt4FullSTELinear(nn.Module):
         self.q_i4_packed.view(-1)[e0 // 2 : e1 // 2].copy_(_pack_i4_signed(q_c))
 
     def clip_ratio_a4(self) -> torch.Tensor:
-        return 0.65 + 0.35 * torch.sigmoid(self.clip_logit)
+        return 1.8 + 2.7 * torch.sigmoid(self.clip_logit)
 
     def effective_i4_scales(self) -> torch.Tensor:
         s = self.orig_i4_scales * torch.exp(self.i4_scale_delta.clamp(-1.0, 1.0))
@@ -504,10 +507,13 @@ class RawInt4FullSTELinear(nn.Module):
         x_w = (x2d - self.mu.unsqueeze(0)) * eff_su.unsqueeze(0)
         x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128)
 
-        # Detach dynamic per-group amax to avoid 128x concentrated argmax gradient spikes
-        amax = x_rot.detach().abs().amax(dim=-1, keepdim=True)
-        clip_a4 = self.clip_ratio_a4()
-        s4 = (amax * clip_a4).clamp_min(1e-8) / 7.0
+        # RMS + amax guard (detached stats to avoid argmax spikes; ordered sum64_rows per AGENTS.md)
+        x_rot_det = x_rot.detach()
+        amax = x_rot_det.abs().amax(dim=-1, keepdim=True)
+        x_sq_f64 = (x_rot_det * x_rot_det).reshape(-1, 128).to(dtype=torch.float64)
+        rms = torch.sqrt(sum64_rows(x_sq_f64).to(device=self.dev, dtype=torch.float32) / 128.0).reshape(M, K // 128, 1)
+        alpha_a4 = self.clip_ratio_a4()
+        s4 = torch.minimum(rms * alpha_a4, amax).clamp_min(1e-8) / 7.0
         u4 = torch.clamp(x_rot / s4, -7.0, 7.0)
         u4_q = u4 + (torch.round(u4) - u4).detach()
         a4_hat = (u4_q * s4).reshape(M, K).to(dtype=torch.bfloat16)
@@ -515,7 +521,8 @@ class RawInt4FullSTELinear(nn.Module):
         D = self.dense_per_shard
         S = self.dense_shards
         if D > 0:
-            s8 = amax.clamp_min(1e-8) / 127.0
+            bound8 = torch.minimum(rms * self.rms_alpha_a8, amax) if self.rms_alpha_a8 > 0.0 else amax
+            s8 = bound8.clamp_min(1e-8) / 127.0
             u8 = torch.clamp(x_rot / s8, -127.0, 127.0)
             u8_q = u8 + (torch.round(u8) - u8).detach()
             a8_hat = (u8_q * s8).reshape(M, K).to(dtype=torch.bfloat16)

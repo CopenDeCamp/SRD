@@ -746,7 +746,9 @@ __global__ void srd3b_quantize_act_k128_kernel(
     const float * __restrict__ X,             // [M, K] float32
     const float * __restrict__ mu,            // [K] float32 (or nullptr)
     const float * __restrict__ su_whitened,   // [K] float32 (or nullptr)
-    float clip_ratio_a4,                      // e.g. 1.0 or optimal clip (e.g. 0.85)
+    float clip_ratio_a4,                      // legacy amax ratio when rms_alpha_a4 <= 0
+    float rms_alpha_a4,                       // >0: bound4 = min(rms * rms_alpha_a4, amax)
+    float rms_alpha_a8,                       // >0: bound8 = min(rms * rms_alpha_a8, amax)
     uint32_t * __restrict__ out_A4_packed,    // [M, K / 8] uint32
     float    * __restrict__ out_scale_A4,     // [M, K / 128] float32
     int8_t   * __restrict__ out_A8,           // [M, K] int8 (or nullptr)
@@ -794,17 +796,21 @@ __global__ void srd3b_quantize_act_k128_kernel(
     // Normalize by 1 / sqrt(128)
     constexpr float kInvSqrt128 = 0.08838834764831845f;
     float amax = 0.0f;
+    float sum_sq = 0.0f;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         v[j] *= kInvSqrt128;
         amax = fmaxf(amax, fabsf(v[j]));
+        sum_sq += v[j] * v[j];
     }
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        sum_sq += __shfl_xor(sum_sq, off, 32);
     }
-
-    float scale4 = fmaxf(amax * clip_ratio_a4, 1e-8f) / 7.0f;
+    float rms = sqrtf(sum_sq * (1.0f / 128.0f));
+    float bound4 = (rms_alpha_a4 > 0.0f) ? fminf(rms * rms_alpha_a4, amax) : (amax * clip_ratio_a4);
+    float scale4 = fmaxf(bound4, 1e-8f) / 7.0f;
     float inv_s4 = 1.0f / scale4;
 
     uint32_t nib4 = 0u;
@@ -825,7 +831,8 @@ __global__ void srd3b_quantize_act_k128_kernel(
     }
 
     if (out_A8 != nullptr && out_scale_A8 != nullptr) {
-        float scale8 = fmaxf(amax, 1e-8f) / 127.0f;
+        float bound8 = (rms_alpha_a8 > 0.0f) ? fminf(rms * rms_alpha_a8, amax) : amax;
+        float scale8 = fmaxf(bound8, 1e-8f) / 127.0f;
         float inv_s8 = 1.0f / scale8;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -853,7 +860,9 @@ __global__ void srd3b_quantize_act_k64_kernel(
     const float * __restrict__ X,             // [M, K] float32
     const float * __restrict__ mu,            // [K] float32 (or nullptr)
     const float * __restrict__ su_whitened,   // [K] float32 (or nullptr)
-    float clip_ratio_a4,                      // e.g. 1.0 or optimal clip (e.g. 0.85)
+    float clip_ratio_a4,                      // legacy amax ratio when rms_alpha_a4 <= 0
+    float rms_alpha_a4,                       // >0: bound4 = min(rms * rms_alpha_a4, amax)
+    float rms_alpha_a8,                       // >0: bound8 = min(rms * rms_alpha_a8, amax)
     uint32_t * __restrict__ out_A4_packed,    // [M, K / 8] uint32
     float    * __restrict__ out_scale_A4,     // [M, K / 64] float32
     int8_t   * __restrict__ out_A8,           // [M, K] int8 (or nullptr)
@@ -901,17 +910,21 @@ __global__ void srd3b_quantize_act_k64_kernel(
     // Normalize by 1 / sqrt(64) = 0.125 (exact binary float)
     constexpr float kInvSqrt64 = 0.125f;
     float amax = 0.0f;
+    float sum_sq = 0.0f;
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         v[j] *= kInvSqrt64;
         amax = fmaxf(amax, fabsf(v[j]));
+        sum_sq += v[j] * v[j];
     }
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
         amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        sum_sq += __shfl_xor(sum_sq, off, 32);
     }
-
-    float scale4 = fmaxf(amax * clip_ratio_a4, 1e-8f) / 7.0f;
+    float rms = sqrtf(sum_sq * (1.0f / 64.0f));
+    float bound4 = (rms_alpha_a4 > 0.0f) ? fminf(rms * rms_alpha_a4, amax) : (amax * clip_ratio_a4);
+    float scale4 = fmaxf(bound4, 1e-8f) / 7.0f;
     float inv_s4 = 1.0f / scale4;
 
     uint32_t nib2 = 0u;
@@ -934,7 +947,8 @@ __global__ void srd3b_quantize_act_k64_kernel(
     }
 
     if (out_A8 != nullptr && out_scale_A8 != nullptr) {
-        float scale8 = fmaxf(amax, 1e-8f) / 127.0f;
+        float bound8 = (rms_alpha_a8 > 0.0f) ? fminf(rms * rms_alpha_a8, amax) : amax;
+        float scale8 = fmaxf(bound8, 1e-8f) / 127.0f;
         float inv_s8 = 1.0f / scale8;
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -972,7 +986,8 @@ int srd3b_encode_exact_launch(
 }
 
 int srd3b_quantize_act_k128_launch(
-    const void *X, const void *mu, const void *su_whitened, float clip_ratio_a4,
+    const void *X, const void *mu, const void *su_whitened,
+    float clip_ratio_a4, float rms_alpha_a4, float rms_alpha_a8,
     void *out_A4_packed, void *out_scale_A4, void *out_A8, void *out_scale_A8,
     int M, int K
 ) {
@@ -982,7 +997,8 @@ int srd3b_quantize_act_k128_launch(
     int grid = (total_blocks + waves_per_cta - 1) / waves_per_cta;
     hipLaunchKernelGGL(
         srd3b_quantize_act_k128_kernel, dim3(grid), dim3(waves_per_cta * 32), 0, 0,
-        (const float*)X, (const float*)mu, (const float*)su_whitened, clip_ratio_a4,
+        (const float*)X, (const float*)mu, (const float*)su_whitened,
+        clip_ratio_a4, rms_alpha_a4, rms_alpha_a8,
         (uint32_t*)out_A4_packed, (float*)out_scale_A4, (int8_t*)out_A8, (float*)out_scale_A8,
         M, K
     );
@@ -990,7 +1006,8 @@ int srd3b_quantize_act_k128_launch(
 }
 
 int srd3b_quantize_act_k64_launch(
-    const void *X, const void *mu, const void *su_whitened, float clip_ratio_a4,
+    const void *X, const void *mu, const void *su_whitened,
+    float clip_ratio_a4, float rms_alpha_a4, float rms_alpha_a8,
     void *out_A4_packed, void *out_scale_A4, void *out_A8, void *out_scale_A8,
     int M, int K
 ) {
@@ -1000,7 +1017,8 @@ int srd3b_quantize_act_k64_launch(
     int grid = (total_blocks + waves_per_cta - 1) / waves_per_cta;
     hipLaunchKernelGGL(
         srd3b_quantize_act_k64_kernel, dim3(grid), dim3(waves_per_cta * 32), 0, 0,
-        (const float*)X, (const float*)mu, (const float*)su_whitened, clip_ratio_a4,
+        (const float*)X, (const float*)mu, (const float*)su_whitened,
+        clip_ratio_a4, rms_alpha_a4, rms_alpha_a8,
         (uint32_t*)out_A4_packed, (float*)out_scale_A4, (int8_t*)out_A8, (float*)out_scale_A8,
         M, K
     );

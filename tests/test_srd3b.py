@@ -236,6 +236,8 @@ def test_srd3b_quantize_act_k128_parity() -> None:
         mu=torch.from_numpy(mu).cuda(),
         su_whitened=torch.from_numpy(su).cuda(),
         clip_ratio_a4=0.85,
+        rms_alpha_a4=0.0,
+        rms_alpha_a8=0.0,
         also_a8=True,
         lib=lib,
     )
@@ -267,6 +269,8 @@ def test_srd3b_quantize_act_k64_parity() -> None:
         mu=torch.from_numpy(mu).cuda(),
         su_whitened=torch.from_numpy(su).cuda(),
         clip_ratio_a4=0.85,
+        rms_alpha_a4=0.0,
+        rms_alpha_a8=0.0,
         also_a8=True,
         lib=lib,
     )
@@ -302,9 +306,52 @@ def test_srd3b_quantize_act_k64_parity() -> None:
     A4_u, s4_u = quantize_activations_gpu(
         torch.from_numpy(X).cuda(), group_k=64,
         mu=torch.from_numpy(mu).cuda(), su_whitened=torch.from_numpy(su).cuda(),
-        clip_ratio_a4=0.85, also_a8=False, lib=lib,
+        clip_ratio_a4=0.85, rms_alpha_a4=0.0, rms_alpha_a8=0.0, also_a8=False, lib=lib,
     )
     assert torch.equal(A4_u, A4_d) and torch.equal(s4_u, s4_d)
+
+
+@pytest.mark.skipif(not _cuda_available(), reason="ROCm/CUDA GPU required")
+def test_srd3b_quantize_act_rms_amax_guard_parity() -> None:
+    """Verify RMS + amax guard (min(rms * alpha, amax)) on K=128 and K=64 for A4 & A8."""
+    from srd_quark_plugin.numeric import sum64_rows
+
+    lib = load_srd3b_lib()
+    rng = np.random.default_rng(406)
+    for group_k, K in ((128, 256), (64, 320)):
+        M = 16
+        X = rng.standard_normal((M, K)).astype(np.float32)
+        mu = rng.normal(0.0, 0.2, size=(K,)).astype(np.float32)
+        su = rng.choice([-1.0, 1.0], size=(K,)).astype(np.float32)
+        # Row 0: Hadamard-aligned constant -> concentrates into k=0 after FWHT (amax/rms = sqrt(group_k) >= 8 > 5.0!)
+        X[0, :group_k] = mu[:group_k] + su[:group_k] * 10.0
+        # Row 1: single delta spike before FWHT -> uniform +/-c after FWHT (amax == rms < 2.7*rms -> amax guard active!)
+        X[1, :group_k] = mu[:group_k]
+        X[1, 0] = mu[0] + su[0] * 10.0
+
+        A4_d, s4_d, A8_d, s8_d = quantize_activations_gpu(
+            torch.from_numpy(X).cuda(),
+            group_k=group_k,
+            mu=torch.from_numpy(mu).cuda(),
+            su_whitened=torch.from_numpy(su).cuda(),
+            rms_alpha_a4=2.7,
+            rms_alpha_a8=5.0,
+            also_a8=True,
+            lib=lib,
+        )
+        X_rot = apply_hadamard_right_f64(
+            torch.from_numpy(((X - mu[None, :]) * su[None, :]).astype(np.float64)), group_k
+        )
+        Xg = X_rot.reshape(M, K // group_k, group_k)
+        amax_ref = Xg.abs().amax(dim=-1).numpy()
+        rms_ref = np.sqrt(sum64_rows((Xg * Xg).reshape(-1, group_k)).numpy().reshape(M, K // group_k) / float(group_k))
+        s4_ref = np.maximum(np.minimum(rms_ref * 2.7, amax_ref), 1e-8) / 7.0
+        s8_ref = np.maximum(np.minimum(rms_ref * 5.0, amax_ref), 1e-8) / 127.0
+        assert np.allclose(s4_d.cpu().numpy(), s4_ref, rtol=1e-5, atol=1e-6)
+        assert np.allclose(s8_d.cpu().numpy(), s8_ref, rtol=1e-5, atol=1e-6)
+        # Confirm both branches actually exercised: outlier clipped (< amax/7) and guard active (<= amax/7)
+        assert float(s4_d[0, 0].item()) < float(amax_ref[0, 0] / 7.0)
+        assert float(s4_d[1, 0].item()) <= float(amax_ref[1, 0] / 7.0) + 1e-6
 
 
 @pytest.mark.skipif(not _cuda_available(), reason="ROCm/CUDA GPU required")
