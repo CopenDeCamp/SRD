@@ -543,18 +543,17 @@ class RawInt4GroupSTELinear(nn.Module):
 
     @torch.no_grad()
     def export_production_int4_payload(self) -> Dict[str, Any]:
-        """Export exact production INT4 [-8,+7] + FP16 group scales [S, R, G_w] with zero re-quant gap."""
+        """Export exact production INT4 [-8,+7] + FP16 group scales [S, R, G_w] as CPU Tensors (zero pickle-buffer RAM spike)."""
         S, D, R = self.dense_shards, self.dense_per_shard, self.i4_per_shard
-        eff_i4_s = self.effective_i4_scales().detach().to(dtype=torch.float16)  # [S, R, G_w]
-        packed_i4_list = [self.q_i4_packed[s].detach().cpu().numpy().copy() for s in range(S)]
+        eff_i4_s = self.effective_i4_scales().detach().to(dtype=torch.float16).cpu().contiguous()
+        i4_packed_cpu = self.q_i4_packed.detach().cpu().contiguous()
 
         if D > 0 and self.W_dense_i8 is not None:
-            eff_den_s = self.effective_dense_scales().detach().to(dtype=torch.float16)
-            den_q_np = self.W_dense_i8.detach().cpu().numpy().copy()
-            den_s_np = eff_den_s.cpu().numpy().copy()
+            eff_den_s = self.effective_dense_scales().detach().to(dtype=torch.float16).cpu().contiguous()
+            den_q_t = self.W_dense_i8.detach().cpu().contiguous()
         else:
-            den_q_np = np.zeros((S, 0, self.in_features), dtype=np.int8)
-            den_s_np = np.zeros((S, 0), dtype=np.float16)
+            den_q_t = torch.zeros((S, 0, self.in_features), dtype=torch.int8)
+            eff_den_s = torch.zeros((S, 0), dtype=torch.float16)
 
         return {
             "layer_idx": self.layer_idx,
@@ -565,15 +564,15 @@ class RawInt4GroupSTELinear(nn.Module):
             "a_group_size": self.a_group_size,
             "dense_shards": S,
             "dense_per_shard": D,
-            "i4_packed_u8": np.stack(packed_i4_list, axis=0),  # [S, R, K // 2] uint8
-            "i4_scales_fp16": eff_i4_s.cpu().numpy().copy(),   # [S, R, G_w] FP16
-            "dense_q_i8": den_q_np,
-            "dense_scales_fp16": den_s_np,
-            "mu": self.mu.detach().cpu().numpy().copy(),
-            "su_whitened_fp16": self.effective_su().detach().to(dtype=torch.float16).cpu().numpy().copy(),
-            "sv_fp16": self.effective_sv().detach().to(dtype=torch.float16).cpu().numpy().copy(),
-            "mean_bias": self.mean_bias.detach().cpu().numpy().copy(),
-            "inv_row_perm": self.inv_row_perm.detach().cpu().numpy().copy(),
+            "i4_packed_u8": i4_packed_cpu,                                                  # [S, R, K // 2] uint8
+            "i4_scales_fp16": eff_i4_s,                                                     # [S, R, G_w] FP16
+            "dense_q_i8": den_q_t,
+            "dense_scales_fp16": eff_den_s,
+            "mu": self.mu.detach().cpu().contiguous(),
+            "su_whitened_fp16": self.effective_su().detach().to(dtype=torch.float16).cpu().contiguous(),
+            "sv_fp16": self.effective_sv().detach().to(dtype=torch.float16).cpu().contiguous(),
+            "mean_bias": self.mean_bias.detach().cpu().contiguous(),
+            "inv_row_perm": self.inv_row_perm.detach().cpu().contiguous(),
             "rms_alpha_a4": float(self.rms_alpha_a4().item()),
             "rms_alpha_a8": float(self.rms_alpha_a8),
         }
@@ -641,7 +640,7 @@ def self_test_group_ste_parity() -> None:
         ya = mod(x)
         pay = mod.export_production_int4_payload()
         # Re-run exact production forward from exported payload
-        x_w = (x.float() - torch.from_numpy(pay["mu"]).to(dev)) * torch.from_numpy(pay["su_whitened_fp16"].astype(np.float32)).to(dev)
+        x_w = (x.float() - pay["mu"].to(dev)) * pay["su_whitened_fp16"].to(dev, dtype=torch.float32)
         xr = F.linear(x_w.reshape(M, K // 128, 128), H128)
         am = xr.abs().amax(dim=-1, keepdim=True)
         rm = torch.sqrt(sum64_rows((xr * xr).reshape(-1, 128).to(torch.float64)).to(dev, torch.float32) / 128.0).reshape(M, K // 128, 1)
@@ -652,16 +651,16 @@ def self_test_group_ste_parity() -> None:
         a8 = (torch.round(torch.clamp(xr / s8, -127.0, 127.0)) * s8).reshape(M, K).to(torch.bfloat16)
         outs = []
         for s in range(S):
-            wd = torch.from_numpy(pay["dense_q_i8"][s]).to(dev, dtype=torch.bfloat16)
-            sd = torch.from_numpy(pay["dense_scales_fp16"][s].astype(np.float32)).to(dev)
+            wd = pay["dense_q_i8"][s].to(dev, dtype=torch.bfloat16)
+            sd = pay["dense_scales_fp16"][s].to(dev, dtype=torch.float32)
             outs.append(F.linear(a8, wd).float() * sd.unsqueeze(0))
-            qi = _unpack_i4_to_bf16(torch.from_numpy(pay["i4_packed_u8"][s]).to(dev)).float().reshape(R, K // G_w, G_w)
-            si = torch.from_numpy(pay["i4_scales_fp16"][s].astype(np.float32)).to(dev)
+            qi = _unpack_i4_to_bf16(pay["i4_packed_u8"][s].to(dev)).float().reshape(R, K // G_w, G_w)
+            si = pay["i4_scales_fp16"][s].to(dev, dtype=torch.float32)
             wi = (qi * si.unsqueeze(-1)).reshape(R, K).to(torch.bfloat16)
             outs.append(F.linear(a4, wi).float())
         yr = torch.cat(outs, dim=1)
-        yu = F.linear(yr.reshape(M, N // 32, 32), H32).reshape(M, N) * torch.from_numpy(pay["sv_fp16"].astype(np.float32)).to(dev)
-        yb = (yu.index_select(1, torch.from_numpy(pay["inv_row_perm"]).to(dev)) + torch.from_numpy(pay["mean_bias"]).to(dev)).to(torch.bfloat16)
+        yu = F.linear(yr.reshape(M, N // 32, 32), H32).reshape(M, N) * pay["sv_fp16"].to(dev, dtype=torch.float32)
+        yb = (yu.index_select(1, pay["inv_row_perm"].to(dev)) + pay["mean_bias"].to(dev)).to(torch.bfloat16)
     rel_p = float((ya.float() - yb.float()).norm().item() / yb.float().norm().clamp_min(1e-8).item())
     assert rel_p == 0.0, f"Zero-requant-gap mismatch: rel_p={rel_p}"
     print(
@@ -710,6 +709,7 @@ def build_vram_balanced_dmap(target_set: set[Tuple[int, str]], n_layers: int = 5
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--init-dir", type=Path, default=None, help="Optional override directory for cached LDLQ init chunks")
     parser.add_argument("--train-corpus", type=Path, default=ROOT / "datasets/pass2_mixed_1024/train_mixed_1024.u32")
     parser.add_argument("--teacher-dir", type=Path, default=PASS2_BASE_DIR / "teacher_shards_train_mixed_1024")
     parser.add_argument("--eval-cache", type=Path, default=PASS2_BASE_DIR / "eval_teachers.pt")
@@ -728,8 +728,16 @@ def main() -> None:
     parser.add_argument("--lr-aux-scale", type=float, default=2.5, help="Multiplier for other continuous aux params")
     parser.add_argument("--freeze-w-steps", type=int, default=0, help="0 = smooth lr_w warmup from step 1 (no catch-up jump)")
     parser.add_argument("--eval-every", type=int, default=4)
+    parser.add_argument("--ckpt-every", type=int, default=8, help="Save full resumable STE checkpoint every N steps (0=off)")
+    parser.add_argument("--vram-fraction", type=float, default=0.88, help="Cap PyTorch VRAM allocator so hipBLASLt always retains raw headroom")
+    parser.add_argument("--no-resume", action="store_true", help="Ignore existing ste_ckpt_latest.pt and start from step 0")
     parser.add_argument("--save-final-payload", action="store_true")
     args = parser.parse_args()
+
+    # Cap PyTorch caching allocator per GPU so hipBLASLt workspaces never hit raw hipMalloc OOM
+    if 0.0 < float(args.vram_fraction) < 1.0 and torch.cuda.is_available():
+        for gi in range(torch.cuda.device_count()):
+            torch.cuda.set_per_process_memory_fraction(float(args.vram_fraction), gi)
 
     t_all = time.perf_counter()
     out_dir: Path = args.out_dir
@@ -776,9 +784,11 @@ def main() -> None:
 
     teacher_dir = args.teacher_dir
     teacher_dir.mkdir(parents=True, exist_ok=True)
-    init_dir = out_dir / f"raw_i4_w{args.w_group_size}_init_chunks"
+    init_dir = args.init_dir if args.init_dir is not None else (out_dir / f"raw_i4_w{args.w_group_size}_init_chunks")
     init_dir.mkdir(parents=True, exist_ok=True)
     resume_meta_path = out_dir / "ste_resume_meta.json"
+    resume_ckpt_dir = out_dir / "ste_ckpt_latest"
+    best_pay_path = out_dir / "pass2_group_raw_i4_best.pt"
     report_path = out_dir / "pass2_group_ste_report.json"
 
     chunk_ranges = [(c0, min(50, c0 + 6)) for c0 in range(14, 50, 6)]
@@ -985,7 +995,8 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # --- Phase 3: Build 4-GPU VRAM-Balanced STE Model & Train ---
-    eval_cache = load_ckpt(args.eval_cache)
+    # mmap=True keeps 26 GB eval_teachers.pt file-backed (~0 GB anonymous RSS instead of 26 GB!)
+    eval_cache = torch.load(args.eval_cache, map_location="cpu", weights_only=False, mmap=True)
     test_cached = eval_cache["test_cached"]
     val16k_cached = eval_cache["val16k_cached"]
     bf16_test = eval_cache["bf16_test"]
@@ -1148,7 +1159,98 @@ def main() -> None:
                 probe_prev_q[pk] = q_cur.clone()
         return 100.0 * changed_step / max(1, total), 100.0 * changed_cum / max(1, total)
 
+    def _clear_all_gpu_caches() -> None:
+        for gi in range(torch.cuda.device_count()):
+            with torch.cuda.device(gi):
+                torch.cuda.empty_cache()
+
+    def _export_prod_payload_dict(meta_report: Dict[str, Any]) -> Dict[str, Any]:
+        packed_i4 = {k: ste_i4_mods[k].export_production_int4_payload() for k in sorted(ste_i4_mods)}
+        srd4b_deltas = {
+            k: {
+                "sv_delta": ste_4b_mods[k].sv_delta.detach().cpu().clone(),
+                "mean_bias": ste_4b_mods[k].mean_bias.detach().cpu().clone(),
+            }
+            for k in sorted(ste_4b_mods)
+        }
+        trained_norms = {name: p.detach().to(dtype=torch.bfloat16).cpu().clone() for name, p in norm_named}
+        return {
+            "raw_i4_packed": packed_i4,
+            "srd4b_deltas": srd4b_deltas,
+            "trained_norms": trained_norms,
+            "pass1_ptq_path": str(PASS1_PTQ_PATH),
+            "report": meta_report,
+        }
+
+    def _save_resume_ckpt(step_idx: int, best_comb: float, init_alpha: float, s0_t: Dict[str, Any], s0_v: Dict[str, Any], hist: List[Dict[str, Any]]) -> None:
+        """Save sharded STE resume state into ``resume_ckpt_dir`` with bounded <7 GB host RAM peak."""
+        t_ck0 = time.perf_counter()
+        resume_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        # 1. Save Raw-INT4 modules sharded by GPU (only ~6 GB on host at a time)
+        for gi in range(4):
+            shard_i4 = {}
+            for k in sorted(ste_i4_mods):
+                qm = ste_i4_mods[k]
+                if qm.dev.index != gi:
+                    continue
+                shard_i4[k] = {
+                    "W_i4_rot": qm.W_i4_rot.detach().cpu(),
+                    "q_i4_packed": qm.q_i4_packed.detach().cpu(),
+                    "i4_scale_delta": qm.i4_scale_delta.detach().cpu(),
+                    "dense_scale_delta": qm.dense_scale_delta.detach().cpu() if qm.dense_scale_delta is not None else None,
+                    "su_delta": qm.su_delta.detach().cpu(),
+                    "sv_delta": qm.sv_delta.detach().cpu(),
+                    "mean_bias": qm.mean_bias.detach().cpu(),
+                    "clip_logit": qm.clip_logit.detach().cpu(),
+                }
+            if shard_i4:
+                atomic_torch_save(shard_i4, resume_ckpt_dir / f"raw_i4_gpu{gi}.pt")
+                del shard_i4
+                gc.collect()
+        # 2. Save optimizer state zero-copy (8-bit states are already CPU tensors -> streamed straight to zip)
+        opt_states = []
+        for p in all_trainable:
+            st_p = opt.state.get(p)
+            if not st_p:
+                opt_states.append(None)
+            else:
+                opt_states.append({
+                    sk: (sv.detach() if (isinstance(sv, torch.Tensor) and sv.device.type == "cpu") else (sv.detach().cpu() if isinstance(sv, torch.Tensor) else sv))
+                    for sk, sv in st_p.items()
+                })
+        atomic_torch_save(opt_states, resume_ckpt_dir / "opt_states.pt")
+        del opt_states
+        gc.collect()
+        # 3. Write meta.pt LAST as atomic commit marker
+        srd4b_st = {
+            k: {
+                "sv_delta": ste_4b_mods[k].sv_delta.detach().cpu(),
+                "mean_bias": ste_4b_mods[k].mean_bias.detach().cpu(),
+            }
+            for k in sorted(ste_4b_mods)
+        }
+        norm_st = {name: p.detach().cpu() for name, p in norm_named}
+        atomic_torch_save(
+            {
+                "step": int(step_idx),
+                "best_comb_kld": float(best_comb),
+                "best_alpha": float(init_alpha),
+                "s0_test": s0_t,
+                "s0_val": s0_v,
+                "history": hist,
+                "srd4b_state": srd4b_st,
+                "norm_state": norm_st,
+                "sched_state": sched.state_dict(),
+            },
+            resume_ckpt_dir / "meta.pt",
+        )
+        del srd4b_st, norm_st
+        gc.collect()
+        _clear_all_gpu_caches()
+        print(f"  [Checkpoint] Saved sharded STE resume state @ step {step_idx} -> {resume_ckpt_dir.name}/ ({time.perf_counter()-t_ck0:.1f}s)", flush=True)
+
     def eval_both(*, fp16_round: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        _clear_all_gpu_caches()
         for qm in ste_i4_mods.values():
             qm.eval_fp16_round = fp16_round
         with torch.no_grad():
@@ -1156,33 +1258,96 @@ def main() -> None:
             mv = evaluate_cached_set_multigpu(model, dmap, val16k_cached)
         for qm in ste_i4_mods.values():
             qm.eval_fp16_round = False
+        _clear_all_gpu_caches()
         return mt, mv
 
-    # Quick Step 0 RMS-alpha sweep on test.jsonl (~45s) to pick optimal initial rms_alpha_a4
-    print("\n[Step 0 RMS+amax Guard Sweep] Selecting optimal initial rms_alpha_a4...", flush=True)
-    best_alpha, best_kld = 2.7, float("inf")
-    for cand_a in (2.5, 2.7, 2.9, 3.1, 3.4):
-        for qm in ste_i4_mods.values():
-            qm.set_rms_alpha_a4(cand_a)
-            qm.eval_fp16_round = True
-        with torch.no_grad():
-            mt_c = evaluate_cached_set_multigpu(model, dmap, test_cached)
-        print(f"  alpha_rms_a4={cand_a:.2f} -> test: KLD={mt_c['kld']:.5f} Top1={100*mt_c['top1']:5.2f}% PPL={mt_c['ppl']:.4f}", flush=True)
-        if mt_c["kld"] < best_kld:
-            best_kld = float(mt_c["kld"])
-            best_alpha = cand_a
-    for qm in ste_i4_mods.values():
-        qm.set_rms_alpha_a4(best_alpha)
-        qm.eval_fp16_round = False
-    print(f"  -> Selected init rms_alpha_a4 = {best_alpha:.2f} (a8 guard = 5.0)", flush=True)
+    start_step = 1
+    best_comb_kld = float("inf")
+    history: List[Dict[str, Any]] = []
 
-    s0_test, s0_val = eval_both(fp16_round=True)
-    print(
-        f"\n[Step 0 PTQ (40.1% Raw-INT4 W=K{args.w_group_size} A=K{args.a_group_size} RMS+amax a4={best_alpha:.2f}/a8=5.0 4%D LDLQ + 59.9% Pass 1 SRD-4b)]\n"
-        f"  test:   KLD={s0_test['kld']:.5f} Top1={100*s0_test['top1']:5.2f}% Top5={100*s0_test['top5']:5.2f}% PPL={s0_test['ppl']:.4f}\n"
-        f"  val16k: KLD={s0_val['kld']:.5f} Top1={100*s0_val['top1']:5.2f}% Top5={100*s0_val['top5']:5.2f}% PPL={s0_val['ppl']:.4f}",
-        flush=True,
-    )
+    if (not args.no_resume) and (resume_ckpt_dir / "meta.pt").is_file():
+        print(f"\n[Resume] Loading sharded STE checkpoint from {resume_ckpt_dir}/...", flush=True)
+        ck = load_ckpt(resume_ckpt_dir / "meta.pt")
+        start_step = int(ck["step"]) + 1
+        best_comb_kld = float(ck["best_comb_kld"])
+        best_alpha = float(ck["best_alpha"])
+        s0_test = ck["s0_test"]
+        s0_val = ck["s0_val"]
+        history = list(ck["history"])
+        with torch.no_grad():
+            for gi in range(4):
+                sh_p = resume_ckpt_dir / f"raw_i4_gpu{gi}.pt"
+                if not sh_p.is_file():
+                    continue
+                sh_i4 = torch.load(sh_p, map_location="cpu", weights_only=False, mmap=True)
+                for k, st_m in sh_i4.items():
+                    qm = ste_i4_mods[k]
+                    qm.W_i4_rot.copy_(st_m["W_i4_rot"].to(device=qm.dev, dtype=qm.W_i4_rot.dtype))
+                    qm.q_i4_packed.copy_(st_m["q_i4_packed"].to(device=qm.dev, dtype=qm.q_i4_packed.dtype))
+                    qm.i4_scale_delta.copy_(st_m["i4_scale_delta"].to(device=qm.dev, dtype=qm.i4_scale_delta.dtype))
+                    if qm.dense_scale_delta is not None and st_m["dense_scale_delta"] is not None:
+                        qm.dense_scale_delta.copy_(st_m["dense_scale_delta"].to(device=qm.dev, dtype=qm.dense_scale_delta.dtype))
+                    qm.su_delta.copy_(st_m["su_delta"].to(device=qm.dev, dtype=qm.su_delta.dtype))
+                    qm.sv_delta.copy_(st_m["sv_delta"].to(device=qm.dev, dtype=qm.sv_delta.dtype))
+                    qm.mean_bias.copy_(st_m["mean_bias"].to(device=qm.dev, dtype=qm.mean_bias.dtype))
+                    qm.clip_logit.copy_(st_m["clip_logit"].to(device=qm.dev, dtype=qm.clip_logit.dtype))
+                del sh_i4
+                gc.collect()
+            for k, st_4b in ck["srd4b_state"].items():
+                qm4 = ste_4b_mods[k]
+                qm4.sv_delta.copy_(st_4b["sv_delta"].to(device=qm4.dev, dtype=qm4.sv_delta.dtype))
+                qm4.mean_bias.copy_(st_4b["mean_bias"].to(device=qm4.dev, dtype=qm4.mean_bias.dtype))
+            for name, p in norm_named:
+                p.copy_(ck["norm_state"][name].to(device=p.device, dtype=p.dtype))
+            # Restore Blockwise8BitAdamW state with mmap=True to avoid doubling 40 GB host RAM
+            opt_states_loaded = torch.load(resume_ckpt_dir / "opt_states.pt", map_location="cpu", weights_only=False, mmap=True)
+            for p, st_p in zip(all_trainable, opt_states_loaded):
+                if st_p is None:
+                    continue
+                is_8b = bool(st_p.get("is_8bit", False))
+                restored: Dict[str, Any] = {}
+                for sk, sv in st_p.items():
+                    if isinstance(sv, torch.Tensor):
+                        target_dev = torch.device("cpu") if (is_8b or sk == "master_res_f16") else p.device
+                        restored[sk] = sv.clone().to(device=target_dev).contiguous()
+                    else:
+                        restored[sk] = sv
+                opt.state[p] = restored
+            del opt_states_loaded
+        sched.load_state_dict(ck["sched_state"])
+        for pk in probe_keys:
+            probe_prev_q[pk] = ste_i4_mods[pk].q_i4_packed.detach().cpu().clone()
+        del ck
+        gc.collect()
+        _clear_all_gpu_caches()
+        print(f"  [Resume] Restored step {start_step - 1}/{total_opt_steps} (best_comb_kld={best_comb_kld:.5f}); resuming at step {start_step}", flush=True)
+    else:
+        # Quick Step 0 RMS-alpha sweep on test.jsonl (~45s) to pick optimal initial rms_alpha_a4
+        print("\n[Step 0 RMS+amax Guard Sweep] Selecting optimal initial rms_alpha_a4...", flush=True)
+        best_alpha, best_kld = 2.7, float("inf")
+        for cand_a in (2.5, 2.7, 2.9, 3.1, 3.4):
+            for qm in ste_i4_mods.values():
+                qm.set_rms_alpha_a4(cand_a)
+                qm.eval_fp16_round = True
+            with torch.no_grad():
+                mt_c = evaluate_cached_set_multigpu(model, dmap, test_cached)
+            print(f"  alpha_rms_a4={cand_a:.2f} -> test: KLD={mt_c['kld']:.5f} Top1={100*mt_c['top1']:5.2f}% PPL={mt_c['ppl']:.4f}", flush=True)
+            if mt_c["kld"] < best_kld:
+                best_kld = float(mt_c["kld"])
+                best_alpha = cand_a
+        for qm in ste_i4_mods.values():
+            qm.set_rms_alpha_a4(best_alpha)
+            qm.eval_fp16_round = False
+        print(f"  -> Selected init rms_alpha_a4 = {best_alpha:.2f} (a8 guard = 5.0)", flush=True)
+
+        s0_test, s0_val = eval_both(fp16_round=True)
+        best_comb_kld = 0.5 * float(s0_test["kld"]) + 0.5 * float(s0_val["kld"])
+        print(
+            f"\n[Step 0 PTQ (40.1% Raw-INT4 W=K{args.w_group_size} A=K{args.a_group_size} RMS+amax a4={best_alpha:.2f}/a8=5.0 4%D LDLQ + 59.9% Pass 1 SRD-4b)]\n"
+            f"  test:   KLD={s0_test['kld']:.5f} Top1={100*s0_test['top1']:5.2f}% Top5={100*s0_test['top5']:5.2f}% PPL={s0_test['ppl']:.4f}\n"
+            f"  val16k: KLD={s0_val['kld']:.5f} Top1={100*s0_val['top1']:5.2f}% Top5={100*s0_val['top5']:5.2f}% PPL={s0_val['ppl']:.4f}",
+            flush=True,
+        )
 
     teacher_train: List[Dict[str, torch.Tensor]] = []
     for sh_start in range(0, n_train_seqs, 512):
@@ -1193,12 +1358,12 @@ def main() -> None:
     print(f"  Loaded {len(teacher_train)} multi-domain teacher seqs ({len(teacher_train)*args.seq_len:,} tok)", flush=True)
 
     qad_stages, _stage_cache = build_qad_1f1b_stages(model, dmap, micro_bs=args.micro_bs, seq_len=args.seq_len)
-    history: List[Dict[str, Any]] = []
     t_tr0 = time.perf_counter()
+    steps_done_this_run = 0
     for gi in range(4):
         torch.cuda.reset_peak_memory_stats(gi)
 
-    for opt_step in range(1, total_opt_steps + 1):
+    for opt_step in range(start_step, total_opt_steps + 1):
         opt.zero_grad(set_to_none=True)
         base_seq = (opt_step - 1) * args.seqs_per_step
         step_microbatches = [
@@ -1255,27 +1420,31 @@ def main() -> None:
         cur_lr_s = opt.param_groups[0]["lr"]
         opt.step()
         sched.step()
+        steps_done_this_run += 1
 
-        if opt_step in (1, 2):
+        if opt_step in (start_step, start_step + 1):
             for gi in range(4):
                 print(
                     f"  [VRAM after step {opt_step}] GPU {gi}: cur={torch.cuda.memory_allocated(gi)/2**30:.2f} GiB, "
+                    f"res={torch.cuda.memory_reserved(gi)/2**30:.2f} GiB, "
                     f"peak={torch.cuda.max_memory_allocated(gi)/2**30:.2f} GiB / 31.86 GiB",
                     flush=True,
                 )
-            torch.cuda.empty_cache()
+        # Release fragmented cached blocks on EVERY GPU every step to prevent hipBLASLt raw OOM
+        _clear_all_gpu_caches()
 
         flip_step, flip_cum = compute_probe_flip_pcts()
         s_delta_max = max(float(p.detach().abs().max().item()) for p in p_i4_scl)
         alphas = [float(qm.rms_alpha_a4().item()) for qm in ste_i4_mods.values()]
         dt = time.perf_counter() - t_tr0
         tok_done = opt_step * args.seqs_per_step * args.seq_len
-        eta_min = (dt / float(opt_step)) * float(total_opt_steps - opt_step) / 60.0
+        tok_run = steps_done_this_run * args.seqs_per_step * args.seq_len
+        eta_min = (dt / float(max(1, steps_done_this_run))) * float(total_opt_steps - opt_step) / 60.0
         print(
             f"  step {opt_step:3d}/{total_opt_steps} ({tok_done/1e6:5.2f}M tok) | train_KL={step_loss:.5f} | "
             f"gn_w={gn_w:5.3f} gn_aux={gn_aux:5.3f} | lr_w={cur_lr_w:.2e} lr_s={cur_lr_s:.2e} | "
             f"max|ds|={s_delta_max:.2e} flip={flip_step:5.3f}% (cum={flip_cum:5.2f}%) | "
-            f"a4_rms=[{min(alphas):.2f},{sum(alphas)/len(alphas):.2f},{max(alphas):.2f}] | {tok_done/dt:5.0f} tok/s | {dt/60:5.1f}m (eta {eta_min:4.1f}m)",
+            f"a4_rms=[{min(alphas):.2f},{sum(alphas)/len(alphas):.2f},{max(alphas):.2f}] | {tok_run/dt:5.0f} tok/s | {dt/60:5.1f}m (eta {eta_min:4.1f}m)",
             flush=True,
         )
 
@@ -1296,16 +1465,26 @@ def main() -> None:
                 "kld_reduction_pct_val16k": round(red_v, 2),
             }
             history.append(rec)
+            comb_kld = 0.5 * float(mt["kld"]) + 0.5 * float(mv["kld"])
+            best_mark = ""
+            if comb_kld < best_comb_kld:
+                best_comb_kld = comb_kld
+                best_mark = " *NEW BEST*"
+                atomic_torch_save(_export_prod_payload_dict({"step": opt_step, "rec": rec}), best_pay_path)
+                _clear_all_gpu_caches()
             print(
                 f"  >>> [Eval step {opt_step:3d} ({tok_done/1e6:.2f}M tok)] "
                 f"test: KLD={mt['kld']:.5f} ({red_t:+.1f}%) Top1={100*mt['top1']:5.2f}% Top5={100*mt['top5']:5.2f}% PPL={mt['ppl']:.4f} | "
-                f"val16k: KLD={mv['kld']:.5f} ({red_v:+.1f}%) Top1={100*mv['top1']:5.2f}% Top5={100*mv['top5']:5.2f}% PPL={mv['ppl']:.4f}",
+                f"val16k: KLD={mv['kld']:.5f} ({red_v:+.1f}%) Top1={100*mv['top1']:5.2f}% Top5={100*mv['top5']:5.2f}% PPL={mv['ppl']:.4f}{best_mark}",
                 flush=True,
             )
             atomic_json_save(
-                {"status": "running" if opt_step < total_opt_steps else "completed", "step0_test": s0_test, "step0_val": s0_val, "history": history},
+                {"status": "running" if opt_step < total_opt_steps else "completed", "best_comb_kld": round(best_comb_kld, 6), "step0_test": s0_test, "step0_val": s0_val, "history": history},
                 resume_meta_path,
             )
+
+        if args.ckpt_every > 0 and opt_step % args.ckpt_every == 0 and opt_step < total_opt_steps:
+            _save_resume_ckpt(opt_step, best_comb_kld, best_alpha, s0_test, s0_val, history)
 
     final_rec = history[-1]
     report = {
@@ -1340,25 +1519,7 @@ def main() -> None:
 
     if args.save_final_payload:
         pay_path = out_dir / "pass2_group_raw_i4_packed.pt"
-        packed_i4 = {k: ste_i4_mods[k].export_production_int4_payload() for k in sorted(ste_i4_mods)}
-        srd4b_deltas = {
-            k: {
-                "sv_delta": ste_4b_mods[k].sv_delta.detach().cpu().clone(),
-                "mean_bias": ste_4b_mods[k].mean_bias.detach().cpu().clone(),
-            }
-            for k in sorted(ste_4b_mods)
-        }
-        trained_norms = {name: p.detach().to(dtype=torch.bfloat16).cpu().clone() for name, p in norm_named}
-        atomic_torch_save(
-            {
-                "raw_i4_packed": packed_i4,
-                "srd4b_deltas": srd4b_deltas,
-                "trained_norms": trained_norms,
-                "pass1_ptq_path": str(PASS1_PTQ_PATH),
-                "report": report,
-            },
-            pay_path,
-        )
+        atomic_torch_save(_export_prod_payload_dict(report), pay_path)
         print(f"  Saved complete production W4A4+W4A8 checkpoint -> {pay_path}", flush=True)
 
 

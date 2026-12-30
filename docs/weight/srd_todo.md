@@ -6,30 +6,26 @@
 
 ---
 
-## 1. 最優先：Pass 2（50.2% `Raw-INT4` フルパラメータ STE 検証・分岐判定）
+## 1. 最優先：A8 軸（`SRD-4b` W4A8 / `SRD-3b → i8` W3A8）への一本化と本番モデル構築
 
-`Muse-Glimmer-1.5-30B` の最良 95 MLP モジュール（50.2% パラメータ）を `Raw-INT4 per-ch + 4% Dense`（`4.171 bpw / 1.92×`）、残り 321 モジュールを Pass 1 `SRD-4b` 凍結で構成し、4-GPU 1F1B ＋ `Blockwise8BitAdamW` でフルパラメータ STE を検証する（[`scripts/pass2_ste_50pct_raw_i4.py`](../../scripts/pass2_ste_50pct_raw_i4.py)）。
+> **Pass 2 W4A4 分岐ゲート判定（2026-12-30 確定）：`PIVOT`（R9700 での W4A4 凍結）**
+>
+> 50.2% `per-ch` 80-step STE（`-14.7% / -21.3%`）および 40.1% `W=K128, A=K128` RMS+`amax` ガード 36-step STE（`test 0.074〜0.078 / 90.5〜91.1%`、`val16k 0.0487 / 92.19%`）はいずれも分岐ゲート「`-45%` 未満で頭打ち（`< 93.0%`）」に該当。W4A4 の精度確保には最低 `K=32` 毎のマイクロスケールが必要だが、R9700（`gfx1201`）には `WMMA+Scale` 命令がなくスループットが崩壊するため、`gfx1201` での W4A4 路線を凍結し **A8 軸（W4A8 / W3A8）** へ一本化した（詳細：[srd_benchmark.md](./srd_benchmark.md) §4.4 / [srd_w4a4_spec.md](./srd_w4a4_spec.md)）。
 
-- [ ] **Pass 2 先行チェック（3.15M〜10M tok）の完走と KLD 削減率判定**
-  - Step 0 PTQ 基準（`test KLD = 0.0883〜0.0913` / `val_16k KLD = 0.0653〜0.0680`）からの実測 KLD 削減率を計測し、以下の 3 分岐ゲートで次方針を確定する：
-
-| 50.2% 構成での実測 KLD 削減率（PTQ 基準） | 到達 KLD 目安 (`test` / `val_16k`) | 次の打ち手 |
-| :--- | :---: | :--- |
-| **`-60〜65%` 以上に到達** | `≤ 0.035` / `≤ 0.025` (`~94.5%+`) | **GO**：本番 20M〜50M tok 仕上げ ＋ `Raw-INT4` 専用 `iu4` HIP カーネル＆融合量子化実装 ＋ `shelf` E2E Prefill `1.30×` 検証へ |
-| **`-45〜55%` 付近で頭打ち** | `0.041〜0.050` / `0.029〜0.036` | W4A4 比率を **`35〜42%`（Prefill `1.20〜1.25×`）** へ調整し、`Top-1 ≥ 94.5%` を死守 |
-| **`-45%` 未満で頭打ち** | `> 0.050` (`< 93.0%`) | A4 ノイズ床が物理天井と判定。Prefill 1.3× W4A4 路線を見直し、W4A8 (`SRD-4b`) 最適化軸へ舵を切る |
+- [x] **Pass 2 W4A4 先行検証・粒度スイープ・分岐判定の完了（`PIVOT` 確定）**
+- [ ] **`Muse-Glimmer-1.5-30B` 全層 W4A8（`SRD-4b`）本番量子化＆品質検証**
+  - `use_act_whitening=True`＋`scale_refit=True`＋PoC 2（`ldlq_scale_grid` サンプル 32 行探索＋対角 Hessian 重み付きエンコード、推論コスト増 0・PTQ 追加時間 +10% 程度）で全 416 Linear を高精度 `SRD-4b` 化し、既キャッシュの `eval_teachers.pt`（`test.jsonl` / `val_16k`）で BF16 対照評価を実施する。
+  - A8 活性化量子化は FWHT128 後 $\alpha^* \approx 4.3\text{–}4.5\sigma > \text{amax}\approx 3.0\sigma$ に基づき、RMS クリップなしの純粋 `peak / 127.0f` を維持する。
+- [ ] **`SRD-3b → i8`（W3A8・1-Launch 3 帯域）実モデル適用検証（任意・Decode 帯域圧縮軸）**
+  - 実装済みの [`srd3b_i8.hip`](../../src/srd_quark_plugin/kernels/srd3b_i8.hip) を低感度 MLP 層へ適用し、A8 統一のまま平均 bpw `~3.4〜3.7` で `Top-1 ≥ 94.5%` が維持できるか検証する。
 
 ---
 
-## 2. Pass 2 GO 時の本番仕上げ・`gfx1201` カーネル＆ランタイム統合
+## 2. *(凍結・アーカイブ)* W4A4 (`iu4`) 本番仕上げ・カーネル統合
 
-- [ ] **本番フル STE 仕上げ学習（20M〜50M tok）と本番 INT4 パック出力**
-  - `--save-final-payload` で signed INT4 `[-8, +7]` / Dense INT8 `[-127, +127]` / FP16 スケールへ厳密書き出し（再量子化ギャップ `0.000` を確認）。
-- [ ] **`Raw-INT4`（`per-ch + 4% Dense`）専用 `gfx1201` `iu4` WMMA カーネル実装**
-  - 復号命令 0・LDS `0 B` の生 signed `i4` タイル（`16×32 = 256 B`）＋ 1 パス同時 `A4/A8` 量子化（`group K=128`）＋ レジスタ融合 Epilogue（`scale_W → had_n=32 → sv → mean_bias → row_perm`）を実装し、CPU 参照と `max_diff = 0`・`SPILL = 0 B` を検証する。
-  - `group K=128`（`acc_i32 + acc_f32` 併用）と `per-token` の `MT` 別 VGPR 占有率を実測し、最適タイルサイズを確定する。
-- [ ] **`shelf` 推論ランタイム統合＆E2E ベンチマーク検証**
-  - `Raw-INT4` + `SRD-4b` ハイブリッドチェックポイントを `shelf` へロワーリングし、E2E Prefill **`1.30×`**（vs W4A8）および Decode レイテンシ・VRAM・出力品質（長文脈・下流タスク）を検証する。
+> R9700（`gfx1201`）では `WMMA+Scale` 不在のため凍結。将来ハードウェア（CDNA 4 / RDNA 5 等のネイティブ `WMMA+Scale` 対応機で `K=32` / `K=16` スケールがゼロ・オーバーヘッド実行可能な環境）に移行した際にのみ再開する。
+
+- [ ] *(凍結)* `Raw-INT4` 専用 `iu4` WMMA カーネル実装＆`shelf` W4A4 統合
 
 ---
 
