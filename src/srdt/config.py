@@ -129,7 +129,7 @@ def _normalize_override_entry(raw_entry: Any) -> dict[str, Any]:
 
 @dataclass
 class SRDConfig(_ConfigBase):
-    """Configuration for :class:`~srd_quark_plugin.processor.SRDProcessor`.
+    """Configuration for :class:`~srdt.processor.SRDProcessor`.
 
     Inherits Quark's ``BaseAlgoConfig`` when Quark is importable so ``QuarkAlgorithm``
     registration and ``QConfig`` JSON serialization work natively.

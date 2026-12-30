@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from srd_quark_plugin import (
+from srdt import (
     PRECISION_PRESETS,
     SRDConfig,
     SRDLinear,
@@ -31,7 +31,7 @@ from srd_quark_plugin import (
     sum64_rows,
     wmma_gemm_srd,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
+from srdt.codec import CODEBOOK_SIZE, PRESETS
 
 
 def _cuda_available() -> bool:

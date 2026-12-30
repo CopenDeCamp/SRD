@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     Blockwise8BitAdamW,
     MemoryEfficientAdafactor,
     stochastic_round_bf16_,

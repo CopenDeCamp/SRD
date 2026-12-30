@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     QuantizedSRDWeight,
     SRD4BQuantSpec,
     SRDConfig,
@@ -17,8 +17,8 @@ from srd_quark_plugin import (
     quantize_codebook,
     select_srd4b_target_linears,
 )
-from srd_quark_plugin import srd4b_worker as srd4b_worker_mod
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
+from srdt import srd4b_worker as srd4b_worker_mod
+from srdt.codec import CODEBOOK_SIZE, PRESETS
 
 
 def _make_quick_tp_i8(seed: int = 2026) -> np.ndarray:

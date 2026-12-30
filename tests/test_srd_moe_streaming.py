@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
-from srd_quark_plugin import (
+from srdt import (
     ENGRAM_FILENAME,
     MOE_DEFAULT_EXCLUDE_PATTERNS,
     SRDConfig,
@@ -28,8 +28,8 @@ from srd_quark_plugin import (
     quantize_linear_weight,
     quantize_model_streaming,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS, pack_biased_tp_u32
-from srd_quark_plugin.streaming import (
+from srdt.codec import CODEBOOK_SIZE, PRESETS, pack_biased_tp_u32
+from srdt.streaming import (
     LazyHFModelHandle,
     _call_block,
     _reinit_meta_rotary_buffers,

@@ -1,6 +1,6 @@
 """Deterministic ascending FP64 reductions on ROCm/HIP GPUs.
 
-Bit-identical to :mod:`srd_quark_plugin.ordered_sum_cpu` and to a scalar
+Bit-identical to :mod:`srdt.ordered_sum_cpu` and to a scalar
 ascending FP64 loop: one thread owns one row, accumulates in a register with
 ``__dadd_rn``, and performs no cross-lane or tree reduction.
 """

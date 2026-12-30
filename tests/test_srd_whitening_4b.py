@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     SRDConfig,
     SRDLinear,
     TunableSRDLinear,
@@ -22,7 +22,7 @@ from srd_quark_plugin import (
     sqnr_db,
     sum64_rows,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
+from srdt.codec import CODEBOOK_SIZE, PRESETS
 
 
 def _make_quick_tp_i8(seed: int = 2026) -> np.ndarray:

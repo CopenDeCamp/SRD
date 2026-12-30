@@ -11,12 +11,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as ckpt
 
-from srd_quark_plugin import (
+from srdt import (
     PipelineStageSpec,
     chunked_lm_head_kl_backward,
     run_1f1b_pipeline_step,
 )
-from srd_quark_plugin.numeric import sum64_rows
+from srdt.numeric import sum64_rows
 
 
 class _ToyBlock(nn.Module):
@@ -273,7 +273,7 @@ def test_1f1b_pipeline_gpu_parity() -> None:
 def test_ordered_sum_hip_non_default_stream_no_race() -> None:
     """Regression: ordered_sum_hip must execute on PyTorch's current non-default HIP stream."""
     import threading
-    from srd_quark_plugin import ordered_sum_cpu, ordered_sum_hip
+    from srdt import ordered_sum_cpu, ordered_sum_hip
 
     dev = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
     assert ordered_sum_hip.is_available(dev), f"ordered_sum_hip unavailable: {ordered_sum_hip.status()}"

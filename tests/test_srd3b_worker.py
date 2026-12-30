@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from srd_quark_plugin import (
+from srdt import (
     SRD3BQuantSpec,
     StreamLDLCache,
     dispatch_work_stealing,

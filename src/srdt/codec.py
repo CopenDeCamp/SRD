@@ -1,6 +1,6 @@
 """SRD core codec, codebook utilities, and HIP kernel bridge.
 
-Migrated into ``srd_quark_plugin`` as a self-contained production module
+Migrated into ``srdt`` as a self-contained production module
 (no runtime dependency on ``research/``).
 
 Format summary

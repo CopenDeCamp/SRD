@@ -52,11 +52,11 @@ from safetensors import safe_open  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from srd_quark_plugin.config import SRDConfig  # noqa: E402
-from srd_quark_plugin.export import export_srd_safetensors, load_srd_safetensors  # noqa: E402
-from srd_quark_plugin.hf_model import resolve_model_class  # noqa: E402
-from srd_quark_plugin.qad import QADConfig, run_qad_distillation  # noqa: E402
-from srd_quark_plugin.teacher import load_teacher  # noqa: E402
+from srdt.config import SRDConfig  # noqa: E402
+from srdt.export import export_srd_safetensors, load_srd_safetensors  # noqa: E402
+from srdt.hf_model import resolve_model_class  # noqa: E402
+from srdt.qad import QADConfig, run_qad_distillation  # noqa: E402
+from srdt.teacher import load_teacher  # noqa: E402
 
 
 def _parse_dtype(name: str) -> torch.dtype:

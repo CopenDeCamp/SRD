@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from srd_quark_plugin import (
+from srdt import (
     CODEBOOK_SIZE,
     SRD3BI8_CODEBOOK_SIZE,
     SRD3BI8_PAYLOAD_BYTES,

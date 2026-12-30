@@ -1,4 +1,4 @@
-"""Comprehensive tests for src/srd_quark_plugin (SRD AMD Quark plugin)."""
+"""Comprehensive tests for src/srdt (SRD AMD Quark plugin)."""
 from __future__ import annotations
 
 import copy
@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from srd_quark_plugin import (
+from srdt import (
     ACTIVATION_FORMAT,
     CODEBOOK_SIZE,
     PRESETS,
@@ -717,8 +717,8 @@ def test_processor_offline_packed_and_safetensors_roundtrip() -> None:
 
 
 def test_zero_dependency_on_axioq_quark_plugin() -> None:
-    """Assert srd_quark_plugin has zero static or runtime dependency on axioq_quark_plugin."""
-    pkg_dir = _REPO_ROOT / "src" / "srd_quark_plugin"
+    """Assert srdt has zero static or runtime dependency on axioq_quark_plugin."""
+    pkg_dir = _REPO_ROOT / "src" / "srdt"
     for py_path in sorted(pkg_dir.rglob("*.py")):
         text = py_path.read_text(encoding="utf-8")
         assert "axioq_quark_plugin" not in text, f"Forbidden reference to axioq_quark_plugin in {py_path}"
@@ -735,7 +735,7 @@ class _BlockAxioq:
 sys.meta_path.insert(0, _BlockAxioq())
 
 import torch
-import srd_quark_plugin as rdp
+import srdt as rdp
 
 assert rdp.sum64(torch.tensor([1.0, 2.0, 3.0])) == 6.0
 c = rdp.mm64(torch.eye(4, dtype=torch.float64), torch.ones((4, 2), dtype=torch.float64))

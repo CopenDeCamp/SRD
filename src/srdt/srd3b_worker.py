@@ -143,7 +143,7 @@ class SRD3BQuantSpec:
     """Quantization hyperparameters for one SRD-3b + Plan A Dense INT8 pass.
 
     Supports per-layer overrides via ``layer_overrides`` using the exact same
-    glob / ``re:<regex>`` schema as :class:`~srd_quark_plugin.config.SRDConfig`
+    glob / ``re:<regex>`` schema as :class:`~srdt.config.SRDConfig`
     (e.g. ``{"pattern": "*layers.[0-3].self_attn.*", "dense_top_frac": 0.25}`` or
     ``{"pattern": "*k_proj", "dense_top_frac": 1.0}`` for pure Dense INT8).
     """

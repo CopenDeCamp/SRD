@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     SRDConfig,
     SRDLinear,
     build_n_bands,
@@ -23,7 +23,7 @@ from srd_quark_plugin import (
     quantize_linear_weight,
     quantize_model_streaming,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
+from srdt.codec import CODEBOOK_SIZE, PRESETS
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
@@ -439,7 +439,7 @@ def test_outlier_mixing_rescues_unseen_spike_row_and_improves_sqnr() -> None:
     q_mx = quantize_linear_weight(W, tp_i8, cfg_mix, row_sensitivity=sens, layer_name="spike_layer")
 
     # Rescuing spike rows into Dense INT8 dramatically reduces error on those rows & improves overall SQNR.
-    from srd_quark_plugin import layer_mse
+    from srdt import layer_mse
 
     assert q_no.row_perm is not None and q_mx.row_perm is not None
     assert not set(range(240, 244)).intersection(set(q_no.row_perm[:32].tolist()))

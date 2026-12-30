@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     ActivationCapture,
     Document,
     QuantizedSRDWeight,
@@ -40,11 +40,11 @@ from srd_quark_plugin import (
     save_teacher,
     unrotate_weight,
 )
-from srd_quark_plugin import srd4b_worker as srd4b_worker_mod
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
-from srd_quark_plugin.qad import _evaluate_topk_validation_sum64
-from srd_quark_plugin.streaming import _call_block, capture_initial_block_inputs
-from srd_quark_plugin.teacher import (
+from srdt import srd4b_worker as srd4b_worker_mod
+from srdt.codec import CODEBOOK_SIZE, PRESETS
+from srdt.qad import _evaluate_topk_validation_sum64
+from srdt.streaming import _call_block, capture_initial_block_inputs
+from srdt.teacher import (
     _forward_record,
     assemble_teacher_shards,
     build_teacher_shards,

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from srd_quark_plugin import (
+from srdt import (
     SRD3B_DEFAULT_SCALE,
     SRD3B_DEFAULT_SP,
     SRD3B_ENCODER_PRESETS,
@@ -36,7 +36,7 @@ from srd_quark_plugin import (
     wmma_gemm_srd3b_fused,
     wmma_gemm_srd3b_i32,
 )
-from srd_quark_plugin.rotation import apply_hadamard_right_f64
+from srdt.rotation import apply_hadamard_right_f64
 
 
 def _cuda_available() -> bool:
@@ -314,7 +314,7 @@ def test_srd3b_quantize_act_k64_parity() -> None:
 @pytest.mark.skipif(not _cuda_available(), reason="ROCm/CUDA GPU required")
 def test_srd3b_quantize_act_rms_amax_guard_parity() -> None:
     """Verify RMS + amax guard (min(rms * alpha, amax)) on K=128 and K=64 for A4 & A8."""
-    from srd_quark_plugin.numeric import sum64_rows
+    from srdt.numeric import sum64_rows
 
     lib = load_srd3b_lib()
     rng = np.random.default_rng(406)
@@ -406,8 +406,8 @@ def test_srd3b_encoder_determinism_weighted_and_e2e_w4a4() -> None:
 @pytest.mark.skipif(not _cuda_available(), reason="ROCm/CUDA GPU required")
 def test_srd3b_k640_tp2_1to1_split_parity() -> None:
     """Verify K=640 with had_k=64 splits cleanly 1:1 (320 + 320) for Row-Parallel TP=2."""
-    from srd_quark_plugin.numeric import sum64_rows
-    from srd_quark_plugin.rotation import apply_output_unrotation
+    from srdt.numeric import sum64_rows
+    from srdt.rotation import apply_output_unrotation
 
     lib = load_srd3b_lib()
     cb_unit = train_srd3b_unit_codebook(n_samples=100_000, n_iters=20, seed=1103, device="cuda:0")

@@ -34,17 +34,17 @@ import torch.nn as nn
 import transformers
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
-from srd_quark_plugin.corpus import Document, read_corpus
-from srd_quark_plugin.ldlq import block_ldl
-from srd_quark_plugin.numeric import sum64, sum64_rows
-from srd_quark_plugin.rotation import (
+from srdt.corpus import Document, read_corpus
+from srdt.ldlq import block_ldl
+from srdt.numeric import sum64, sum64_rows
+from srdt.rotation import (
     apply_hadamard_left_f64,
     apply_hadamard_right_f64,
     apply_output_unrotation,
     make_sign_vector,
     rotate_hessian,
 )
-from srd_quark_plugin.srd3b import (
+from srdt.srd3b import (
     SRD3B_DEFAULT_SCALE,
     SRD3B_DEFAULT_SP,
     build_plan_a_n_bands,

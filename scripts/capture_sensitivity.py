@@ -40,19 +40,19 @@ import torch  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from srd_quark_plugin.corpus import read_corpus  # noqa: E402
-from srd_quark_plugin.hf_model import load_unquantized_model  # noqa: E402
-from srd_quark_plugin.sensitivity import (  # noqa: E402
+from srdt.corpus import read_corpus  # noqa: E402
+from srdt.hf_model import load_unquantized_model  # noqa: E402
+from srdt.sensitivity import (  # noqa: E402
     capture_output_sensitivity,
     capture_streaming_output_sensitivity,
     save_sensitivity,
 )
-from srd_quark_plugin.streaming import (  # noqa: E402
+from srdt.streaming import (  # noqa: E402
     _call_block,
     capture_initial_block_inputs,
     find_decoder_blocks,
 )
-from srd_quark_plugin.teacher import input_device  # noqa: E402
+from srdt.teacher import input_device  # noqa: E402
 
 
 def main(argv=None) -> int:

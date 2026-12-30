@@ -27,19 +27,19 @@ import transformers
 from safetensors import safe_open
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
-from srd_quark_plugin.codec import load_or_train_codebook, pack_biased_tp_u32
-from srd_quark_plugin.config import SRDConfig
-from srd_quark_plugin.corpus import read_corpus
-from srd_quark_plugin.module import SRDLinear
-from srd_quark_plugin.numeric import sum64, sum64_rows
-from srd_quark_plugin.pipeline_qad import (
+from srdt.codec import load_or_train_codebook, pack_biased_tp_u32
+from srdt.config import SRDConfig
+from srdt.corpus import read_corpus
+from srdt.module import SRDLinear
+from srdt.numeric import sum64, sum64_rows
+from srdt.pipeline_qad import (
     PipelineStageSpec,
     chunked_lm_head_kl_backward,
     run_1f1b_pipeline_step,
 )
-from srd_quark_plugin.rotation import make_sign_vector, sylvester_hadamard
-from srd_quark_plugin.scaling import QuantizedSRDWeight, build_device_quant_contexts
-from srd_quark_plugin.srd3b import (
+from srdt.rotation import make_sign_vector, sylvester_hadamard
+from srdt.scaling import QuantizedSRDWeight, build_device_quant_contexts
+from srdt.srd3b import (
     SRD3B_DEFAULT_SCALE,
     SRD3B_DEFAULT_SP,
     decode_srd3b_gpu,
@@ -47,12 +47,12 @@ from srd_quark_plugin.srd3b import (
     quantize_srd3b_codebook,
     train_srd3b_unit_codebook,
 )
-from srd_quark_plugin.srd3b_worker import (
+from srdt.srd3b_worker import (
     PackedSRD3BModule,
     SRD3BQuantSpec,
     parallel_quantize_srd3b_modules,
 )
-from srd_quark_plugin.srd4b_worker import parallel_quantize_srd4b_modules
+from srdt.srd4b_worker import parallel_quantize_srd4b_modules
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from step3_muse_glimmer_scan import (

@@ -29,7 +29,7 @@ from exl3_int8 import (  # noqa: E402
     quantize_tiles_exl3_int8,
     states,
 )
-from srd_quark_plugin.numeric import mm64  # noqa: E402
+from srdt.numeric import mm64  # noqa: E402
 
 _SCRATCH_CB = Path(
     "/home/zen/.gemini/antigravity-acp/brain/"

@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "srd-quark-plugin"
+name = "srdt"
 version = "0.1.0"
-description = "SRD (Seeded Residual Dither) weight quantisation plugin for AMD Quark"
+description = "SRDT (SRD-Trellis) weight quantization codecs and RDNA 4 HIP kernels"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
@@ -17,7 +17,7 @@ dependencies = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-srd_quark_plugin = ["kernels/*.hip", "kernels/*.cpp"]
+srdt = ["kernels/*.hip", "kernels/*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

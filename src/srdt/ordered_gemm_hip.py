@@ -1,6 +1,6 @@
 """Deterministic ascending FP64 matrix multiply (``mm64_ordered``) on ROCm/HIP GPUs.
 
-Bit-identical (0 ULP) to :mod:`srd_quark_plugin.ordered_gemm_cpu` and to a
+Bit-identical (0 ULP) to :mod:`srdt.ordered_gemm_cpu` and to a
 scalar ascending FP64 loop: each output ``(i, j)`` is accumulated by one thread
 walking ``k = 0 .. K - 1`` in strictly ascending order with separate IEEE-754
 round-to-nearest-even multiply (``__dmul_rn``) and add (``__dadd_rn``), compiled

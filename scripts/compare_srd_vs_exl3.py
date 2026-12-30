@@ -2,7 +2,7 @@
 """Compare quantization error statistics: SRD vs EXL3-INT8 (mul24).
 
 All floating-point error aggregations strictly use ordered ascending FP64
-reductions (``srd_quark_plugin.numeric.sum64`` / ``sum64_rows`` / ``dot64``).
+reductions (``srdt.numeric.sum64`` / ``sum64_rows`` / ``dot64``).
 
 Modes
 -----
@@ -51,7 +51,7 @@ from exl3_int8 import (  # noqa: E402
     quantize_linear_exl3_int8,
     quantize_unit_blocks_exl3_int8,
 )
-from srd_quark_plugin import (  # noqa: E402
+from srdt import (  # noqa: E402
     FAST_ENCODER_PRESETS,
     PRESETS,
     SRDConfig,
@@ -66,7 +66,7 @@ from srd_quark_plugin import (  # noqa: E402
     paired_difference,
     quantize_linear_weight,
 )
-from srd_quark_plugin.numeric import dot64, mm64, sum64, sum64_rows  # noqa: E402
+from srdt.numeric import dot64, mm64, sum64, sum64_rows  # noqa: E402
 
 EVAL_SEEDS = (202612045, 202612046)
 BLOCKS_PER_SEED = 1024

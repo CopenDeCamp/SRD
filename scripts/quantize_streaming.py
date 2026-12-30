@@ -69,13 +69,13 @@ import torch  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from srd_quark_plugin.banding import VALID_SRD_ROW_ORDERS  # noqa: E402
-from srd_quark_plugin.config import PRECISION_PRESETS, SRDConfig  # noqa: E402
-from srd_quark_plugin.corpus import read_corpus  # noqa: E402
-from srd_quark_plugin.hf_model import load_tokenizer_and_processor, resolve_model_class  # noqa: E402
-from srd_quark_plugin.numeric import VALID_MATH_MODES, sum64  # noqa: E402
-from srd_quark_plugin.sensitivity import VALID_N_BAND_SENSITIVITY_MODES, VALID_OUTLIER_METRICS  # noqa: E402
-from srd_quark_plugin.streaming import (  # noqa: E402
+from srdt.banding import VALID_SRD_ROW_ORDERS  # noqa: E402
+from srdt.config import PRECISION_PRESETS, SRDConfig  # noqa: E402
+from srdt.corpus import read_corpus  # noqa: E402
+from srdt.hf_model import load_tokenizer_and_processor, resolve_model_class  # noqa: E402
+from srdt.numeric import VALID_MATH_MODES, sum64  # noqa: E402
+from srdt.sensitivity import VALID_N_BAND_SENSITIVITY_MODES, VALID_OUTLIER_METRICS  # noqa: E402
+from srdt.streaming import (  # noqa: E402
     MOE_DEFAULT_EXCLUDE_PATTERNS,
     export_streaming_checkpoints,
     load_lazy_hf_model,

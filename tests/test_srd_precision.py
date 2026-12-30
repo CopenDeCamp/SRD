@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from srd_quark_plugin import (
+from srdt import (
     ALLOWED_HADAMARD_PAIRS,
     PRESETS,
     SRDConfig,
@@ -51,8 +51,8 @@ from srd_quark_plugin import (
     unrotate_weight,
     validate_hadamard_pair,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE
-from srd_quark_plugin.corpus import Document
+from srdt.codec import CODEBOOK_SIZE
+from srdt.corpus import Document
 
 _SCRATCH_CB = Path(
     "/home/zen/.gemini/antigravity-acp/brain/"

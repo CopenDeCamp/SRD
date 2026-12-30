@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import load_file, save_file
 
-from srd_quark_plugin import (
+from srdt import (
     MTP_FILENAME,
     VISION_FILENAME,
     Document,
@@ -31,8 +31,8 @@ from srd_quark_plugin import (
     quantize_linear_weight,
     quantize_model_streaming,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
-from srd_quark_plugin.streaming import (
+from srdt.codec import CODEBOOK_SIZE, PRESETS
+from srdt.streaming import (
     LazyHFModelHandle,
     _read_safetensors_weight_map,
     _reinit_meta_rotary_buffers,
@@ -601,8 +601,8 @@ class _TinyVLMWithMTP(nn.Module):
 
 def test_separate_mtp_and_vision_safetensors_export_and_reload(tmp_path: Path) -> None:
     """MTP and VLM vision weights export unquantized to mtp.safetensors & vision.safetensors."""
-    from srd_quark_plugin import SRDLinear
-    from srd_quark_plugin.codec import pack_biased_tp_u32
+    from srdt import SRDLinear
+    from srdt.codec import pack_biased_tp_u32
 
     assert is_mtp_key("mtp.fc.weight")
     assert is_mtp_key("mtp.layers.0.mlp.gate_proj.weight")

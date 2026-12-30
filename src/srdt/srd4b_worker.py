@@ -1,13 +1,13 @@
 """Device-agnostic multi-GPU work-stealing worker for SRD-4b module quantization.
 
-Symmetric counterpart to :mod:`srd_quark_plugin.srd3b_worker` built on top of
-the shared codec-agnostic :mod:`srd_quark_plugin.worker` substrate.
+Symmetric counterpart to :mod:`srdt.srd3b_worker` built on top of
+the shared codec-agnostic :mod:`srdt.worker` substrate.
 
 Use this module for independent per-layer multi-GPU SRD-4b quantization (data-free
 or pre-captured calibration statistics / Hessians / §2 whitening), where each
 target ``nn.Linear`` is dispatched dynamically across all visible GPUs via LPT
 work-stealing instead of being bound to ``device_map``. For inter-block error
-propagating sequential quantization, see :mod:`srd_quark_plugin.streaming`.
+propagating sequential quantization, see :mod:`srdt.streaming`.
 """
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ def parallel_quantize_srd4b_modules(
 ) -> Tuple[Dict[str, QuantizedSRDWeight], WorkStealingStats]:
     """Quantize ``targets`` to SRD-4b across ``devices`` using LPT work-stealing.
 
-    Mirrors :func:`~srd_quark_plugin.srd3b_worker.parallel_quantize_srd3b_modules`:
+    Mirrors :func:`~srdt.srd3b_worker.parallel_quantize_srd3b_modules`:
       * Resolves per-layer config via ``cfg.layer_overrides`` → ``cfg_by_key`` →
         ``dense_top_frac_by_key``.
       * Pre-builds per-GPU ``DeviceQuantContext`` (``tp_biased``, all referenced

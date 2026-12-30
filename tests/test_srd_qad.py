@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from srd_quark_plugin import (
+from srdt import (
     TEACHER_FORMAT_TOPK_V1,
     TEACHER_FORMAT_V1,
     Document,
@@ -37,8 +37,8 @@ from srd_quark_plugin import (
     unwrap_and_round_qad,
     wrap_model_for_qad,
 )
-from srd_quark_plugin.codec import BLOCK_WEIGHTS, CODEBOOK_SIZE, PRESETS
-from srd_quark_plugin.rotation import make_sign_vector, rotate_weight
+from srdt.codec import BLOCK_WEIGHTS, CODEBOOK_SIZE, PRESETS
+from srdt.rotation import make_sign_vector, rotate_weight
 
 
 def _make_quick_tp_i8(seed: int = 2026) -> np.ndarray:
@@ -845,7 +845,7 @@ def test_qad_export_reloads_with_wmma_gpu(tmp_path: Path) -> None:
 def test_qad_respects_output_multiplier_and_final_logit_softcapping() -> None:
     """Verify qad.py preserves post-lm_head output_multiplier and final_logit_softcapping."""
     from types import SimpleNamespace
-    from srd_quark_plugin.qad import _forward_doc_kl_loss
+    from srdt.qad import _forward_doc_kl_loss
 
     class _SoftcappedCausalLM(_MiniCausalLM):
         def __init__(self) -> None:

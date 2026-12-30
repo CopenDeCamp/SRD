@@ -47,9 +47,9 @@ import torch  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from srd_quark_plugin.corpus import read_corpus, split_hash  # noqa: E402
-from srd_quark_plugin.hf_model import load_unquantized_model  # noqa: E402
-from srd_quark_plugin.teacher import (  # noqa: E402
+from srdt.corpus import read_corpus, split_hash  # noqa: E402
+from srdt.hf_model import load_unquantized_model  # noqa: E402
+from srdt.teacher import (  # noqa: E402
     TEACHER_FORMAT_TOPK_V1,
     TEACHER_FORMAT_V1,
     assemble_teacher_shards,

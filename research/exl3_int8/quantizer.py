@@ -7,7 +7,7 @@ with ``EXL3_MUL1_MULT = 0x00DCD12D``, bit-stream packing, and exact INT8 grid
 reconstruction ``exl3_int8_ref.decode_q(..., mult=MUL24) * S_FIX``).
 
 All reported quantization error metrics strictly use ordered FP64 ``sum64`` /
-``sum64_rows`` from ``srd_quark_plugin.numeric``.
+``sum64_rows`` from ``srdt.numeric``.
 """
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import torch
 
-from srd_quark_plugin.metrics import layer_mse, layer_nmse, sqnr_db
-from srd_quark_plugin.numeric import sum64, sum64_rows
+from srdt.metrics import layer_mse, layer_nmse, sqnr_db
+from srdt.numeric import sum64, sum64_rows
 
 from .exl3_int8_ref import MUL24, S_FIX, decode_q
 

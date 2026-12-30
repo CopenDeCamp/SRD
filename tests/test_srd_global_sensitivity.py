@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from srd_quark_plugin import (
+from srdt import (
     Document,
     SRDConfig,
     capture_output_sensitivity,
@@ -25,8 +25,8 @@ from srd_quark_plugin import (
     quantize_linear_weight,
     quantize_model_streaming,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS
-from srd_quark_plugin.streaming import (
+from srdt.codec import CODEBOOK_SIZE, PRESETS
+from srdt.streaming import (
     LazyHFModelHandle,
     _call_block,
     _select_block_experts,
@@ -301,7 +301,7 @@ def test_streaming_global_sensitivity_lazy_load_tied_embeddings(tmp_path: Path) 
         meta_model, blocks, calib_batches, block_list_path=b_path, lazy_handle=lazy_handle
     )
 
-    from srd_quark_plugin.streaming import _capture_streaming_global_sensitivity_for_model
+    from srdt.streaming import _capture_streaming_global_sensitivity_for_model
 
     res_lazy = _capture_streaming_global_sensitivity_for_model(
         meta_model,
@@ -373,7 +373,7 @@ def test_streaming_global_sensitivity_moe_3d_experts_non_degenerate() -> None:
         model, blocks, calib_batches, block_list_path=b_path
     )
 
-    from srd_quark_plugin.streaming import _capture_streaming_global_sensitivity_for_model
+    from srdt.streaming import _capture_streaming_global_sensitivity_for_model
 
     res = _capture_streaming_global_sensitivity_for_model(
         model,
@@ -400,8 +400,8 @@ def test_design_a_non_clustered_srd_order_and_zero_perm_export(tmp_path: Path) -
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP required")
 
-    from srd_quark_plugin import SRDLinear, build_n_bands, export_srd_safetensors, load_srd_safetensors
-    from srd_quark_plugin.codec import pack_biased_tp_u32
+    from srdt import SRDLinear, build_n_bands, export_srd_safetensors, load_srd_safetensors
+    from srdt.codec import pack_biased_tp_u32
 
     N, K = 128, 128
     # Scattered high-sensitivity rows across original order.

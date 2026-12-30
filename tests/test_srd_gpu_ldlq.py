@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from srd_quark_plugin import (
+from srdt import (
     ActivationCapture,
     BandSpec,
     SRDConfig,
@@ -32,8 +32,8 @@ from srd_quark_plugin import (
     sum64_rows,
     unrotate_weight,
 )
-from srd_quark_plugin.codec import CODEBOOK_SIZE, PRESETS, load_srd_lib
-from srd_quark_plugin.scaling import expand_scales_to_blocks
+from srdt.codec import CODEBOOK_SIZE, PRESETS, load_srd_lib
+from srdt.scaling import expand_scales_to_blocks
 
 
 def _cuda_available() -> bool:
@@ -238,7 +238,7 @@ def test_gpu_ldlq_sweep_bit_exact_to_cpu() -> None:
     )
 
     # Force CPU LDLQ sweep path by masking ordered_gemm_hip.is_available -> False.
-    with mock.patch("srd_quark_plugin.ordered_gemm_hip.is_available", return_value=False):
+    with mock.patch("srdt.ordered_gemm_hip.is_available", return_value=False):
         pay_cpu, q_cpu, dq_cpu, wh_cpu = quantize_blocks_ldlq(
             W,
             L,
@@ -348,7 +348,7 @@ def test_shared_input_hessian_dedup_and_ldl_cache() -> None:
     )
     assert len(ldl_cache) == 1
     # up_proj shares the exact same H_I tensor (and use_hadamard=False, use_s_in=False) -> cache hit!
-    with mock.patch("srd_quark_plugin.scaling.block_ldl", side_effect=AssertionError("expected ldl_cache hit")):
+    with mock.patch("srdt.scaling.block_ldl", side_effect=AssertionError("expected ldl_cache hit")):
         q_up_cached = quantize_linear_weight(
             model.up_proj.weight,
             tp_i8,

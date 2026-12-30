@@ -8,7 +8,7 @@ from typing import List, Tuple
 import pytest
 import torch
 
-from srd_quark_plugin.worker import (
+from srdt.worker import (
     WorkStealingStats,
     dispatch_work_stealing,
     resolve_worker_devices,
@@ -20,7 +20,7 @@ def test_worker_module_has_no_srd3b_dependency() -> None:
     """Verify worker.py has zero imports from codec/srd3b/scaling modules (strict SRP)."""
     import ast
     import inspect
-    from srd_quark_plugin import worker as worker_mod
+    from srdt import worker as worker_mod
 
     tree = ast.parse(inspect.getsource(worker_mod))
     imported: list[str] = []

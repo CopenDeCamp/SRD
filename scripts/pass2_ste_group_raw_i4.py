@@ -36,22 +36,22 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from srd_quark_plugin.corpus import read_corpus
-from srd_quark_plugin.ldlq import block_ldl
-from srd_quark_plugin.numeric import sum64, sum64_rows
-from srd_quark_plugin.optim8bit import Blockwise8BitAdamW, MemoryEfficientAdafactor
-from srd_quark_plugin.pipeline_qad import (
+from srdt.corpus import read_corpus
+from srdt.ldlq import block_ldl
+from srdt.numeric import sum64, sum64_rows
+from srdt.optim8bit import Blockwise8BitAdamW, MemoryEfficientAdafactor
+from srdt.pipeline_qad import (
     chunked_lm_head_kl_backward,
     run_1f1b_pipeline_step,
 )
-from srd_quark_plugin.rotation import (
+from srdt.rotation import (
     apply_hadamard_left_f64,
     apply_hadamard_right_f64,
     make_sign_vector,
     rotate_hessian,
     sylvester_hadamard,
 )
-from srd_quark_plugin.srd3b import build_plan_a_n_bands
+from srdt.srd3b import build_plan_a_n_bands
 from step3_muse_glimmer_scan import (
     ALL_MODS,
     MOD_TO_STREAM,

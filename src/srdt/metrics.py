@@ -1,7 +1,7 @@
 """Repository-ordered FP64 aggregations and distortion metrics for SRD.
 
 All floating-point reductions use ascending FP64 order via
-:mod:`srd_quark_plugin.numeric` (backed by the bundled compiled OpenMP CPU
+:mod:`srdt.numeric` (backed by the bundled compiled OpenMP CPU
 kernel ``kernels/ordered_sum_kernel_cpu.cpp``) so results never depend on
 vendor BLAS / ``Tensor.sum()`` reduction order.
 """

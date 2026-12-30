@@ -301,6 +301,27 @@ from .streaming import (
     load_lazy_hf_model,
     quantize_model_streaming,
 )
+from .allocator import (
+    DEFAULT_SRDT_TIERS,
+    ModuleSensitivity,
+    SRDTTierSpec,
+    allocate_srdt_bits,
+    load_sensitivities_from_scan,
+)
+from .trellis import (
+    SRDT_SHARED_SCALE,
+    SRDT_SHARED_SP,
+    TRELLIS_KERNEL_PATH,
+    SRDTCodecContext,
+    build_srdt_context,
+    build_srdt_kernel,
+    decode_srdt_reference_cpu,
+    encode_srdt_matrix,
+    load_srdt_lib,
+    pack_dense_int8_wm,
+    quantize_matrix_srdt_ldlq,
+    srdt_3band_matmul_i8,
+)
 from .teacher import (
     TEACHER_FORMAT_TOPK_V1,
     TEACHER_FORMAT_V1,
@@ -588,4 +609,22 @@ __all__ = [
     "sha256_json",
     "split_hash",
     "teacher_hash",
+    # SRD-Trellis SWAR (v=16, srdt3b/4b/5b-A) & Dynamic Lagrangian Bit Allocator
+    "DEFAULT_SRDT_TIERS",
+    "ModuleSensitivity",
+    "SRDTCodecContext",
+    "SRDTTierSpec",
+    "SRDT_SHARED_SCALE",
+    "SRDT_SHARED_SP",
+    "TRELLIS_KERNEL_PATH",
+    "allocate_srdt_bits",
+    "build_srdt_context",
+    "build_srdt_kernel",
+    "decode_srdt_reference_cpu",
+    "encode_srdt_matrix",
+    "load_sensitivities_from_scan",
+    "load_srdt_lib",
+    "pack_dense_int8_wm",
+    "quantize_matrix_srdt_ldlq",
+    "srdt_3band_matmul_i8",
 ]
