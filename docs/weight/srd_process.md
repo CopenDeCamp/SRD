@@ -74,7 +74,7 @@ PYTHONPATH=src python scripts/scan_srdt_allocate.py \
    - **① ワースト `o_proj` 救済**：`H < 29.0 dB` / `W < 22.0 dB` / （`H < 30.0 dB` かつ高 `dKLD`）の `o_proj` を `dense_i8` 昇格。
    - **② 最終層 MLP・`Dense 0%` `3b` 全廃・残存 `3b` の `2% Dense` 化**：`L_last` MLP と `srdt3b`（`Dense 0%`）を `srdt4b_1d` へ昇格。末尾近傍の `up_proj` も `4b_1d` へ戻し、残存 `3b` はすべて Stage 1b 最適の **`srdt3b_2d20m`**（`2% Dense + 20% 4b = 3.30 bpw`）へ引き上げる（`val16k` 長文 KLD の揺れを抑制）。
    - **③ ドナー選別は「ローカル `H-OutSQNR` × グローバル `dKLD`」の 2 軸必須**：ローカル `H` が `48〜55 dB` と高くても、`L01.mlp.down_proj`（全層 `dKLD` 1 位）のような前半最上位層や高感度前半 `q_proj`（`dKLD ≥ 0.0020`）を削ると 50 層伝播＋長文 KV 文脈（`val16k`）が悪化する。**グローバル Top-10 `dKLD` は保護**し、`rank > 10` の過剰 `5b` MLP や低感度 `q/gate`（`dKLD ≤ 0.0015`, `H ≥ 37.5 dB`）からビットを捻出する。
-3. **モジュール単位の差分リクオンタイズ（`--reuse-layers-dir`）**：未変更層はシンボリックリンクで 0 秒再利用・未変更ストリームは Gram/LDL スキップし、変更 40〜50 モジュールだけを ~20 分で焼き直して同 bpw で `test` / `val16k` 実 A8 E2E を比較する。
+3. **モジュール単位の差分リクオンタイズ反復ループ（2〜3 回：`v1 → v2 → v3 [→ v4]`）**：Step 3 と同一条件（`--cal-seqs 128 --cal-batch-size 4 --propagate-quant`）のまま `--reuse-layers-dir` で変更モジュールだけを ~20 分で焼き直し（未変更層はシンボリックリンク＋約 4 秒/層で量子化済み出力を伝播）、同 bpw で `test` / `val16k` 実 A8 E2E を比較する。監査 6 項目が 0 件、または `test` / `val16k` の KLD 改善が `< 1〜2%` で飽和した時点で最終プランを確定し、Step 5（1M 本番 PTQ）へ進む。
 4. **実測実績（`Muse-Glimmer-1.5-30B`・16k プレ PTQ 段階での改善幅）**：
    - **v1 (`4.1793 bpw`)**: `test KLD 0.04722 (Top1 93.93%)` / `val16k KLD 0.02834 (Top1 93.58%, PPL 7.038)`
    - **v2 (`4.1771 bpw`)**: `test KLD 0.04110 (-13.0%, Top1 94.42%)` / `val16k KLD 0.02879 (Top1 94.04%, PPL 7.020)`

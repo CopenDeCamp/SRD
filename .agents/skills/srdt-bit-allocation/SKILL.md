@@ -97,31 +97,40 @@ Apply these rules in priority order while keeping `actual_bpw <= target_bpw`:
      - Overspent `srdt5b_2d` MLPs with `H-OutSQNR >= 36 dB` AND NOT in global Top-10 `dKLD` → `srdt4b_1d20m` (`4.24`) or `srdt4b_1d12m` (`4.16`) or `srdt4b_1d` (`4.04` only if `H >= 48 dB` and not #1 `dKLD`).
      - Low-`dKLD` mid/late `srdt5b_2d` `self_attn.q_proj` / `gate_proj` (`dKLD <= 0.0015`, `H >= 37.5 dB`) → `srdt4b_1d20m` (`4.24`).
 
-### Step 4: Incremental Diff Re-Quantization (`v2` / `v3`)
+### Step 4: Iterative Audit → Rebalance → Incremental Diff Re-Quantization Loop (`2–3` Rounds: `v1 → v2 → v3 [→ v4]`)
 
-Generate the rebalanced plan (`--out-plan`) using [scripts/audit_and_rebalance.py](./scripts/audit_and_rebalance.py) (or inspect & adjust its proposed swaps):
+Repeat the following audit-and-rebalance loop **2 to 3 times** (`k = 1 → 2 → 3 [→ 4]`) until the stopping criteria are met:
+
+1. **Generate the next rebalanced plan (`v_{k+1}`)** using [scripts/audit_and_rebalance.py](./scripts/audit_and_rebalance.py) (and inspect its proposed swaps against the 4 audit rules above):
 
 ```bash
 PYTHONPATH=src python .agents/skills/srdt-bit-allocation/scripts/audit_and_rebalance.py \
-  --report <RUN_DIR_V1>/srdt_418_report.json \
+  --report <RUN_DIR_VK>/srdt_418_report.json \
   --scan <SCAN_DIR>/srdt_full_layer_scan.json \
-  --plan <SCAN_DIR>/srdt_plan_v1.json \
+  --plan <SCAN_DIR>/srdt_plan_v<k>.json \
   --target-bpw <TARGET_BPW> \
-  --out-plan <SCAN_DIR>/srdt_plan_v2.json
+  --out-plan <SCAN_DIR>/srdt_plan_v<k+1>.json
 ```
 
-Re-quantize **only changed modules** by passing `--reuse-layers-dir <RUN_DIR_V1>/layers` (unchanged layers are symlinked in 0s; unchanged streams skip Gram/LDL):
+2. **Re-quantize only changed modules** via `--reuse-layers-dir <RUN_DIR_VK>/layers`, keeping **`--cal-seqs 128 --cal-batch-size 4 --propagate-quant`** identical to Step 3 so reused layers and newly quantized layers share the exact same quantized activation distribution (unchanged layers are symlinked and propagate `cal_h` in ~4s/layer; unchanged streams skip Gram/LDL):
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
 PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
-  --plan-json <SCAN_DIR>/srdt_plan_v2.json \
-  --out-dir <RUN_DIR_V2> \
-  --reuse-layers-dir <RUN_DIR_V1>/layers \
-  --cal-seqs 128 --cal-batch-size 4 --skip-qad
+  --plan-json <SCAN_DIR>/srdt_plan_v<k+1>.json \
+  --out-dir <RUN_DIR_VK1> \
+  --reuse-layers-dir <RUN_DIR_VK>/layers \
+  --cal-seqs 128 --cal-batch-size 4 --propagate-quant --skip-qad
 ```
 
-*Note*: Keep `--propagate-quant` off during fast module-level diff swaps if reusing unchanged layers from the same calibration base; validate that BOTH `test` AND `val16k` Real A8 KLD / Top-1 / PPL improve (or stay within noise on one while dropping significantly on the other) at `actual_bpw <= target_bpw`. Repeat once (`v2 -> v3`) if a second audit reveals remaining `<29 dB` `o_proj` or `1% Dense` `3b` drag on `val16k`. Stop iterating once gains saturate (< 1–2% KLD).
+3. **Evaluate & Decide Whether to Iterate Again**:
+   - Confirm `actual_bpw <= target_bpw` and compare Real A8 `test` & `val16k` KLD / Top-1 / PPL against `v_k`.
+   - Re-run `audit_and_rebalance.py` on `<RUN_DIR_VK1>/srdt_418_report.json`.
+   - **Stop and lock `v_final` for Step 5** when either:
+     - All 6 audit violation buckets hit `0` (and no single-layer outlier cliff remains), **OR**
+     - Both `test` and `val16k` KLD improvements saturate (`< 1–2%` delta), **OR**
+     - 3 rebalance rounds (`v1 → v2 → v3 → v4`) have completed (pick the best `v*` on `test` + `val16k`).
+   - *Tip*: If a rebalance modifies an early layer (e.g., `L00–L12`), Step 5's full 1M-token rebuild automatically re-propagates all downstream layers cleanly from scratch.
 
 ### Step 5: Final Production `1M`-Token PTQ (+ Optional Lightweight 1F1B QAD)
 
