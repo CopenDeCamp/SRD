@@ -15,7 +15,7 @@ $$\hat{q} = T_p[p] + d(s)$$
 2. **ブロック共有 seed $s$ による残差ディザ $d(s)$**
    - ブロック内の複数要素が共有するシード $s$ から、要素ごとの残差オフセット $d(s)$（SWAR 乗算ハッシュまたは学習済み 8D テーブル）を生成して加算することで、実効的な表現空間を大幅に拡張する。
 3. **無桁上がり（Zero-Carry）並列復号＆WMMA 直結**
-   - バイアス調整により $T_p[p] + d(s)$ がバイト／ニブル境界を跨ぐ桁上がりを一切起こさない安全域に設計され、**状態遷移ゼロ・1〜2 命令の整数／FP16 加算だけで複数要素を同時復元**し、`iu8` / `iu4` / `f16` WMMA オペランドへ直結できる。
+   - バイアス調整により $T_p[p] + d(s)$ がバイト境界を跨ぐ桁上がりを一切起こさない安全域に設計され、**1〜2 命令の整数／FP16 加算だけで複数要素を同時復元**し、`iu8` / `f16` WMMA オペランドへ直結できる。
 4. **共通前処理による分布均一化**
    - チャネル平均引き（$\mu$）・死んだチャネル保護付き $\sqrt{\sigma}$ 白色化・正規直交ブロック Hadamard 回転（RHT / FWHT）を組み合わせ、外れ値・非均一分散を持つ実 LLM の重みおよび KV 活性化を等方ガウス分布へ近づけてから VQ を適用する。
 
@@ -23,12 +23,11 @@ $$\hat{q} = T_p[p] + d(s)$$
 
 ## 適用領域と詳細ドキュメント
 
-### 1. 重み量子化（`docs/weight/`）
-4 要素 4D VQ（`Tp[4096]` = 16 KiB LDS）＋ 6-bit SWAR ディザによる **`SRD-4b`（厳密 `4.000 payload bpw` / `signed B` `iu8` WMMA）**、および中盤〜後半 MLP を `iu4` WMMA 2× 加速する **ハイブリッド W4A4 / W8A8（`Raw-INT4` / `SRD-3b` + `SRD-4b`）** を定義。
+### 1. 重み量子化（`docs/weight/`：`SRD / SRD-Trellis`, `src/srdt/`）
+4D コードブック（`Tp[4096]` = 16 KiB LDS 共有）＋ 6-bit 無桁上がり SWAR ディザへ連続 4D トレリス（`v=16`, Wave32 `32×32` タイル `__shfl_up`）を融合した **`SRD-Trellis SWAR`（`srdt3b / srdt4b / srdt5b-A` + `Dense INT8` 3-Band、A8 統一 `iu8` WMMA）**、低ビット帯用の **Mode A（2D 共有結合 `1.5〜3.0 bpw`）**、およびレガシー v1 ステートレス `SRD-4b` を定義。
 
-- **コア仕様書（SRD-4b・共通前処理・`srd_v1` 形式）**: [docs/weight/srd_spec.md](weight/srd_spec.md)
-- **W4A4 ハイブリッド拡張仕様（`Raw-INT4` / `SRD-3b`・Epilogue 契約）**: [docs/weight/srd_w4a4_spec.md](weight/srd_w4a4_spec.md)
-- **量子化手順（2-Pass 構築・N-banding・Plan A・STE）**: [docs/weight/srd_process.md](weight/srd_process.md)
+- **コア仕様書（`SRD-Trellis` v2・`SRD-4b` v1・共通前処理・`srd_v1/srdt` 形式）**: [docs/weight/srd_spec.md](weight/srd_spec.md)
+- **量子化手順（マルチドメイン較正・全層スキャン＆動的配分・3-Band / TP・軽量 QAD）**: [docs/weight/srd_process.md](weight/srd_process.md)
 - **計測・ベンチマーク記録**: [docs/weight/srd_benchmark.md](weight/srd_benchmark.md)
 - **残作業・ロードマップ（TODO）**: [docs/weight/srd_todo.md](weight/srd_todo.md)
 
