@@ -20,10 +20,11 @@
 - **非量子化・分離対象**：`embed_tokens`、`lm_head`、および VLM の Vision 部（50 層・`vision.safetensors` へ分離出力）は非量子化で保持し、テキスト部 52 層 × 8 線形射影 = 416 Linear（25.164B params）を量子化対象とする。
 
 ### 1.2 マルチドメインキャリブレーション規約（偏り・ランク不足の防止）
-旧 Pass 1（`16K tok = 64 × 256`・チャット 100%・BOS 100%）では `down_proj` の入力次元 `K = 19,968` に対してランク不足かつドメイン／BOS 偏りが生じていた。本番 PTQ では以下を標準とする：
+旧 Pass 1（`16K tok = 64 × 256`・チャット 100%・BOS 100%）や初期試行（`16K tok = 16 × 1024`）では、`down_proj` の入力次元 `K = 15,360 / 19,968` に対してサンプル数が `N/D ≈ 1.0` とギリギリになり、実測で **`L00/L01 down_proj` の H-OutSQNR が見かけ上約 `+6 dB` 過学習（`49 dB` 誤認 → 1M トークン実測で `43 dB`）** するランク不足が生じた。標準フローでは **2 段階キャリブレーション** を採用する：
 
 - **使用コーパス**：[`datasets/pass2_mixed_1024/train_mixed_1024.u32`](../../datasets/pass2_mixed_1024/manifest.json)（64 seq ブロック単位で全 14 ソースを厳密層化：チャット・推論・日本語・コード 50% ＋ 汎用長文・DeepSWE・OSS・スパイク 50%、BOS 比率 `55%`、評価セットと 64-gram リーク `0 件`）。
-- **推奨トークン量**：**`262,144〜524,288 tok`**（`256〜512 seqs × 1,024 tok`、52 層 forward 所要約 5〜10 分）。`down_proj`（`K = 19,968`）の **`13〜26 倍`** となり入力 Hessian $H_I$ がフルランク・低分散で収束する。長文 RoPE 位置（`pos > 1024`）も重視する場合は `datasets/sidecar_v7_full/corpus/` の `4,096 tok` スライスを数本追加する。
+- **Step 3 高速プレ PTQ（ビット配分探索・監査用）**：**`131,072 tok`**（`--cal-seqs 128 --cal-batch-size 4`、層化ブロック × 2）。`down_proj` でも `N/D = 6.6〜8.5×` のフルランク Hessian となり、1M 本番とほぼ同じ層別難易度の匂いを保ちつつ収集オーバーヘッドを 1/8 に抑えられる。
+- **Step 5 本番 PTQ（最終焼き上げ）**：**`1,048,576 tok`（1M tok）**（`--cal-seqs 1024 --cal-batch-size 4 --propagate-quant`、層化ブロック × 16、`N/D = 52〜68×`）＋ **EXL3 式の層間逐次誤差伝播**（各層の量子化完了後に実 A8 量子化済み層で次層入力 `cal_h` を更新）。CPU 連続バッファ `13.96 GB` に展開し、`sum64_rows` 1024-tok チャンク化＋`alpha = 1 / total_tokens` スケール済み `addmm_` で高精度かつ省 VRAM に集約する。
 
 ### 1.3 活性化統計取得・共通前処理・ブロック LDLQ 手順
 順序固定 FP64（`sum64` / `sum64_rows`）規約のもとで各ストリームの $\mu, \sigma, H_I, \mathrm{diag}(H_O)$ を集計し、**全ティア（`Dense INT8 / srdt5b-A / srdt4b / srdt3b`）共通** で以下を適用する：
@@ -58,13 +59,27 @@ PYTHONPATH=src python scripts/scan_srdt_allocate.py \
 ```
 
 ### 2.2 全 52 層スキャンで確定した配分原則（`Muse-Glimmer-1.5-30B` 実測）
-1. **「末尾 2 層保護」は誤り — 実際は前半 `L00–L11` が最難関・末尾 `L50–L51` が最易層**：
-   - 層合計 `dKLD` は前半 `L00–L11` が **`0.0247〜0.0295`**（最難関 `L08 = 0.02950`）である一方、`L12 → L51` で単調減衰し、**`L51 = 0.00336`・`L50 = 0.00376`（前半の約 1/8）**。末尾保護は固定枠にせず動的配分に委ねる。
+1. **1-module スキャンでは前半 `L00–L11` が最難関・末尾 `L50–L51` は低感度だが、全層同時 PTQ では末尾近傍の `3b` 集中を必ず監査救済する**：
+   - 単一モジュール `dKLD` は前半 `L00–L11` が **`0.0247〜0.0295`**（最難関 `L08 = 0.02950`）で、`L51 = 0.00336`・`L50 = 0.00376` と単調減衰する。しかし全層同時 PTQ では `lm_head` 直前の `L51` MLP が丸ごと `3b` に落ちたり、`Dense 0%` の素 `srdt3b` が連続すると Top-1 / KLD が顕著に悪化するため、Step 3 の監査ルールで `L_last` MLP と `Dense 0%` `3b` を必ず引き上げる。
 2. **回転後外れ値ワースト Top-10 は 10/10 すべて `self_attn.o_proj`**：
-   - 前半高感度＋外れ値二重苦の `L02 / L06 / L08 o_proj` 等は `Dense INT8` または `srdt5b-A`（`2% Dense` 付き）へ優先配分する。
-3. **極小 `v_proj / k_proj`（全体 `0.70%`）のほぼ全層 `Dense INT8` 化＋後半 MLP 3b 回収**：
+   - `L43 (22.69 dB) / L44 (23.61 dB) / L37 (25.45 dB) / L38 / L46 / L34 / L35 / L19` 等の `o_proj` は `2% Dense` の `srdt5b_2d` でも外れ値行を取りこぼす。パラメータ数が `27.3M`（全体の `0.11%`）と軽いため、実測 `H < 29 dB` または `W < 22 dB` の `o_proj` は迷わず `dense_i8` へ昇格させる（1 層 `+0.0032 bpw` で `+15〜+22 dB` 改善）。
+3. **極小 `v_proj / k_proj`（全体 `0.70%`）のほぼ全層 `Dense INT8` 化**：
    - `v_proj`（52/52 層）と `k_proj`（48/52 層）を `Dense INT8 (8.0 bpw)` にしても全体増分は `+0.028 bpw` に留まり、投資効率が圧倒的。
-   - 一方、後半 `L36–L51` の `mlp.gate_proj / up_proj`（効率 `1/400`）を `srdt3b` / `srdt3b_1d15m` へ落としてビットを回収し、前半 `L00–L11` の激戦 MLP（`srdt5b-A`）や `o_proj` へ再投資する。
+
+### 2.3 実測 PTQ 監査→モジュール単位差分リクオンタイズ反復プロトコル（v1 → v2 → v3）
+初回ラグランジュ配分（v1）だけでは「A8 活性化ノイズ床の飽和」「高尖度 `o_proj` の 5b 崩れ」「出力直前 3b 連続壁」を取り切れないため、エージェント用 Skill（[`.agents/skills/srdt-bit-allocation/SKILL.md`](../../.agents/skills/srdt-bit-allocation/SKILL.md)＋[`audit_and_rebalance.py`](../../.agents/skills/srdt-bit-allocation/scripts/audit_and_rebalance.py)）により以下を標準ループとする：
+
+1. **高速プレ PTQ（`131,072 tok`）＋ 実 A8 フル語彙 E2E 評価**：`scripts/quantize_muse_srdt_418.py --cal-seqs 128 --propagate-quant --skip-qad` で v1 レポートを取得。
+2. **監査・再配分（4 原則）**：
+   - **① ワースト `o_proj` 救済**：`H < 29.0 dB` / `W < 22.0 dB` / （`H < 30.0 dB` かつ高 `dKLD`）の `o_proj` を `dense_i8` 昇格。
+   - **② 最終層 MLP・`Dense 0%` `3b` 全廃・残存 `3b` の `2% Dense` 化**：`L_last` MLP と `srdt3b`（`Dense 0%`）を `srdt4b_1d` へ昇格。末尾近傍の `up_proj` も `4b_1d` へ戻し、残存 `3b` はすべて Stage 1b 最適の **`srdt3b_2d20m`**（`2% Dense + 20% 4b = 3.30 bpw`）へ引き上げる（`val16k` 長文 KLD の揺れを抑制）。
+   - **③ ドナー選別は「ローカル `H-OutSQNR` × グローバル `dKLD`」の 2 軸必須**：ローカル `H` が `48〜55 dB` と高くても、`L01.mlp.down_proj`（全層 `dKLD` 1 位）のような前半最上位層や高感度前半 `q_proj`（`dKLD ≥ 0.0020`）を削ると 50 層伝播＋長文 KV 文脈（`val16k`）が悪化する。**グローバル Top-10 `dKLD` は保護**し、`rank > 10` の過剰 `5b` MLP や低感度 `q/gate`（`dKLD ≤ 0.0015`, `H ≥ 37.5 dB`）からビットを捻出する。
+3. **モジュール単位の差分リクオンタイズ（`--reuse-layers-dir`）**：未変更層はシンボリックリンクで 0 秒再利用・未変更ストリームは Gram/LDL スキップし、変更 40〜50 モジュールだけを ~20 分で焼き直して同 bpw で `test` / `val16k` 実 A8 E2E を比較する。
+4. **実測実績（`Muse-Glimmer-1.5-30B`・16k プレ PTQ 段階での改善幅）**：
+   - **v1 (`4.1793 bpw`)**: `test KLD 0.04722 (Top1 93.93%)` / `val16k KLD 0.02834 (Top1 93.58%, PPL 7.038)`
+   - **v2 (`4.1771 bpw`)**: `test KLD 0.04110 (-13.0%, Top1 94.42%)` / `val16k KLD 0.02879 (Top1 94.04%, PPL 7.020)`
+   - **v3 (`4.1771 bpw`)**: **`test KLD 0.03966 (-16.0%, Top1 94.42%, Top5 99.79%)` / `val16k KLD 0.02527 (-10.8% vs v1 / -12.2% vs v2, Top1 94.29%, PPL 7.004)`**
+   - 同条件の `EXL3-INT8-4bpw`（`4.1761 bpw`, 512k tok 逐次伝播 PTQ）は Real A8 で `test 0.03404 (Top1 94.97%)` / `val16k 0.02611 (Top1 95.04%)`。v3 は 16k プレ PTQ 段階ですでに `val16k KLD` を逆転しており、Step 5 の **1M トークン＋逐次伝播 PTQ** で `test` / Top-1 も含めた完全逆転を狙う。
 
 ---
 
@@ -97,9 +112,9 @@ Column-parallel 層（`q / k / v / gate / up`）で TP 分割時に `Dense INT8`
 
 ## 4. 本番フル量子化＆任意 Phase 4（軽量ポスト量子化 QAD）
 
-### 4.1 4-GPU 本番量子化実行（Stage 4）
-- 動的配分計画（例：`srdt_plan_3.95bpw.json` / `srdt_plan_4.18bpw.json`）に従い、4×R9700 並列で全 416 モジュールを量子化する（`v = 16` 固定、`srdt4b: 2.42 Mw/s`、`srdt5b-A: 1.37 Mw/s`、`srdt3b: 2.55 Mw/s` → 30B フル量子化 **`≤ 60 分`**）。
-- 量子化後、既存の `eval_teachers.pt`（`test.jsonl` / `val_16k`, `mmap=True`）および Full-Vocab KLD / Pass@1 で BF16・`EXL3-INT8-4bpw` と直接比較検証する。
+### 4.1 4-GPU 本番量子化実行（Stage 4 / Step 5）
+- 確定した動的配分計画（例：`srdt_plan_4.18bpw_v3.json`）に従い、4×R9700 並列で全 416 モジュールを **`1,048,576 tok`＋`--propagate-quant`** で最終焼き上げする（各層 `layers/layer_XX.pt` へアトミック保存・自動レジューム対応、1 層約 `175s` → 30B フル 1M 本番 PTQ 約 **2.5 時間**）。
+- 量子化後、既存の `eval_teachers.pt`（`test.jsonl` / `val_16k`, `mmap=True`）および Full-Vocab KLD / Top-1 / Top-5 / PPL（順序固定 FP64 `sum64`）で BF16・`EXL3-INT8-4bpw`（`scripts/eval_exl3_int8_4bpw.py`）と直接比較検証する。
 
 ### 4.2 任意 Phase 4：軽量ポスト量子化 QAD（`src/srdt/pipeline_qad.py`）
 - PTQ 単体で十分高精度な場合（`4.0〜4.18 bpw` 帯等）はスキップ可。
