@@ -65,7 +65,7 @@ uint32_t d = h & 0x3F3F3F3Fu;   // 4 バイト独立 6-bit [0..63] ディザ（�
 - **Unsigned B 経路（`SIGNED_OUT = false`）**：
   - `uint32_t wq_u8 = s_tp4[p] + d;`（`^ 0x80808080u` の 1 VALU/quad を削減し、`[0..255]` のまま `v_dot4_i32_iu8(true, x_i8, false, wq_u8)` / `wmma_iu8(true, A, false, B)` へ供給）。
   - 行和補正 `-(row_sum_A[m] << 7)` を出力エピローグで 1 回だけ減算する（Dense バンドは元から signed `int8_t` のまま `sudot4(true, x, true, w)` で処理し補正不要）。
-- **Signed B 経路（`SIGNED_OUT = true`）**：2-Step Super64 Unpack（`wshuf` への展開時）では `(s_tp4[p] + d) ^ 0x80808080u` により標準 signed `int8_t` へ復元する。
+- **Signed B 経路（`SIGNED_OUT = true`）**：L2/L3 常駐 `gemmd` Producer（および `Super64` フォールバック）での 128 行ストリップ展開時は `(s_tp4[p] + d) ^ 0x80808080u` により標準 signed `int8_t` へ復元する。
 
 ### 2.2 非対称トレリス窓とペイロード構造（32 重み = 8 quad 単位）
 
@@ -104,9 +104,9 @@ $$
 
 - **ブロック転置置換 $P_T$**：要素 $(b, j)$（線形位置 $128 b + j$）を線形位置 $j \cdot B + b$ へ写像する厳密直交置換。`down_proj`（$K=19,968, B=156$）では全 156 ブロックを横断混合し（`BlkRMS: 3.33x → 1.04x`, 日本語 OOD A8 SQNR `+6.38〜+6.89 dB`）、`o_proj`（$K=4,096, B=32$）では全 32 Attention ヘッドを均等混合する（`BlkRMS: 2.99x → 1.04x`）。
 - **重み・Hessian の厳密整合**：重み行 $W_{\mathrm{rot}} = T_{\mathrm{2pass}}(H_{32} D_v^{-1} W_{\mathrm{perm}} D_u)$ と回転 Hessian $H_{\mathrm{rot}} = Q_{\mathrm{2pass}}^\top (D_u H D_u) Q_{\mathrm{2pass}}$ は $\langle T(w), T(x)\rangle = \langle w, x\rangle$ を FP64 で `< 1e-12` 厳密保存し、重み側への歪み押し付けは厳密にゼロ。
-- **1-Launch FP16 LDS 融合実装（R9700 / `shelf` `srd_input_rotate_quant_2pass_kernel`）**：
-  - 1 CTA = 1 トークン（256 スレッド = 8 Wave32）、動的 LDS = `K × 2 B`（`o_proj`: `8 KiB`、`down_proj`: **`39.9 KiB` ≤ 64 KiB LDS**）。
-  - Pass 1（`Direct / Swiglu / AttnGate` 融合読込 + `su` + レジスタ内 `FWHT128`）→ FP16 クランプ転置ストア（`[-65504, 65504]`）→ `__syncthreads()` → Pass 2（連続 `uint2` 読込 + `FWHT128` + in-place FP16 ストア + CTA `amax`）→ INT8 書き出しを **1 カーネル・追加 VRAM トラフィック 0 B** で完結（FP16 中間 SQNR `> 60 dB` vs A8 `41 dB`、単体 GPU テスト `rel_l2 = 0.000e+00` 0-ULP 一致）。
+- **1-Launch バンク競合ゼロ FP16 LDS 融合実装（R9700 / `shelf` `srd_input_rotate_quant_2pass_kernel`）**：
+  - 1 CTA = 1 トークン（`512` または `1,024` スレッド = `16〜32` Wave32 で CU Wave 占有率 100%）、128 要素ブロックごとに `+2` half-word パディング（`kBlockStride = 130`, 4-byte 整列 `ds_read2_b32`）を施した動的 LDS = `B × 260 B`（`o_proj`: `8.1 KiB`、`down_proj`: **`40.6 KiB` ≤ 64 KiB LDS**）により `B=32/156` の LDS バンク競合を完全解消。
+  - Pass 1（`Direct / Swiglu / AttnGate` 融合読込＋SwiGLU 入力 `row_perm` 吸収＋`su`＋レジスタ内 `FWHT128`）→ FP16 クランプ転置ストア（`[-65504, 65504]`）→ `__syncthreads()` → Pass 2（`ds_read2_b32` 読込＋`FWHT128`＋VGPR 直接保持＋CTA `amax`）→ INT8 書き出しを **1 カーネル・LDS 1 往復・追加 VRAM トラフィック 0 B** で完結（FP16 中間 SQNR `> 60 dB` vs A8 `41 dB`、単体 GPU テスト `rel_l2 = 0.000e+00` 0-ULP 一致）。
 - **適用対象**：RMSNorm 直後の `q/k/v/gate` および `mlp.gate/up` はもともとブロック間が均一のため `input_transform = "h128"`（1-pass）を維持し、非正規化入力の `o_proj` / `down_proj` のみ `input_transform = "h128_2pass"` を設定する（全 4 ストリーム 2-pass より `o/down` 限定のほうが精度・速度ともに優位）。
 
 ### 3.3 推論演算順（v3.2 標準・純 Per-Token A8）
@@ -133,11 +133,11 @@ $$
 
 | トークン数 `M` | 選択経路 | 実装要点 |
 |---|---|---|
-| **`M = 1〜4`**（Decode） | **`srdt_v3_decode_m1_kcoop_kernel`** | 1 CTA（8 Wave32）が 1 個の 32 行 `H32` タイルを K 軸協調処理。バンド分岐ゼロ・`hipMemset` / `atomicAdd` ゼロ・Wave 0 レジスタ内 5 段 `FWHT32`＋`sv`＋`row_perm` 融合直接書き出し（`0-ULP` 一致）。 |
+| **`M = 1〜4`**（Decode） | **`srdt_v3_decode_m1_kcoop_multi_kernel` / `kcoop_kernel`** | 1 CTA（8 Wave32）が 32 行 `H32` タイルを K 軸協調処理し、Wave 0 レジスタ内 `FWHT32`＋`sv`＋`row_perm` を融合書き出し（`0-ULP` 一致）。同一量子化入力を共有する `q/k/v/gate`（4 射影）および `mlp.gate/up`（2 射影）は Sandwich `srd_norm_rotate_quant_multi_kernel`＋単一 `multi` GEMV に束ねて起動（`tg = 35.24 tok/s`, EXL3 超え）。 |
 | **`M = 5〜8`** | `srdt_v3_gemv_3band_kernel` + エピローグ | 3-Band Split-K GEMV フォールバック。 |
 | **`M = 9〜127`**（小・中バッチ） | `srdt_v3_wmma_3band_kernel` (`MT=1/2/4`) | 4 命令 `v_permlanex16_b32` 転置による 1-Step 融合 `wmma_iu8`。 |
-| **`M ≥ 128`（`wshuf` なし時）** | `srdt_v3_wmma_dual_lds_128x128_kernel` | Dual-LDS 1-Step 融合 `128×128` WMMA（奇数ストライド 9）。 |
-| **`M > 128`（`wshuf` あり・本番 Prefill）** | **`srdt_v3_recon_super64_kernel` ＋ `srd_prefill_super64_kernel`** | 3-Band 重みを 1 回だけ `wshuf`（`srd_wdec_strip` 互換配置）へ展開し、既存 RDNA 4 Super64 W8A8 GEMM で高速実行（`M=2048` で `2,353 tok/s`）。 |
+| **`M = 128`（または `wshuf` なし時）** | `srdt_v3_wmma_dual_lds_128x128_kernel` | Dual-LDS 1-Step 融合 `128×128` WMMA（奇数ストライド 9）。 |
+| **`M > 128`（本番 Prefill）** | **`srdt_v3_prefill_gemmd_kernel` / `splitk_kernel`** | L2/L3 キャッシュ常駐 Producer-Consumer 128 行ストリップ展開＋レジスタ内 `__shfl_xor` `H32` 逆回転融合＋次段 Norm/SwiGLU LDS での `row_perm` 吸収により `tmp_accum` と ~50 GB HBM 往復を全廃（`pp512 = 2,563.8 tok/s`, **`pp2048 = 3,003.8 tok/s`**）。 |
 
 ---
 
@@ -234,7 +234,7 @@ $$
 - [`src/srdt/export.py`](../../src/srdt/export.py) / [`scripts/export_srdt_v3_muse.py`](../../scripts/export_srdt_v3_muse.py) — `srdt_v3` チェックポイントエクスポータ＋CPU ビット一致検証
 - [`scripts/quantize_muse_srdt_418.py`](../../scripts/quantize_muse_srdt_418.py) — 4-GPU 本番 PTQ（`--two-pass-h128 od`, `--sv-row-balance`, `--reuse-layers-dir`）＋クリーン 512K QAD
 - [`tests/test_srdt_trellis.py`](../../tests/test_srdt_trellis.py) — `13 passed`（`h128_2pass` 直交性・Hessian 合同・FP16 LDS 精度・3-Band 全経路・TP=2・LDLQ・動的配分器）
-- `~/work/shelf`（`feat/srd_quant`）：`srd.hip`（`h128_2pass` 1-Launch LDS + `kcoop` Decode + `Super64` Prefill）・`hf_manifest.cpp`・`weight_loader.cpp`・`test_srd_codec`・`test_srd_linear`
+- `~/work/shelf`（`feat/srd_quant`）：`srd.hip`（`h128_2pass` バンク競合ゼロ 1-Launch LDS + `kcoop_multi` Decode + Sandwich `norm_rotate_quant_multi` + L2 常駐 `srdt_v3_prefill_gemmd`）・`direct_forward.hip`・`model_weights.cpp`（量子化モデル自動 `Int8W32 lm_head`）・`hf_manifest.cpp`・`weight_loader.cpp`・`test_srd_codec`・`test_srd_linear`
 
 ---
 

@@ -43,18 +43,21 @@
 - **純 PTQ 時点で既に `EXL3-W4A16` を撃破**：`v3.1 PTQ (0.01119) → v3.2 PTQ (0.01080)` で `-0.00039` 改善（`mean W-SQNR = 28.14 dB`, `mean H-OutSQNR = 40.15 dB`）。
 - **クリーン 512K QAD（`0% sidecar_v7`, `--qad-lr-scale 0.35`, Step 12）**：さらに `-0.00035` 改善し **`0.01045`**（EXL3-INT8 比 **`-0.00047`**、EXL3-W4A16 比 **`-0.00039`**）。
 
-### 1.3 `shelf`（`feat/srd_quant`, 1× R9700, `kv=bf16`）E2E 実機ベンチマーク
+### 1.3 `shelf`（`feat/srd_quant`, 1× R9700, `kv=bf16`）E2E 実機ベンチマーク（AB/BA 交互計測）
 
-エクスポート成果物：`models/srdt/Muse-Glimmer-1.5-30B-SRDT-v3.2-4.175bpw/`（`srd_model.safetensors = 17.41 GiB`, `vision.safetensors = 3.5 GiB`, `avg_bpw = 4.17492`, 24 モジュール CPU ビット一致検証済）。`test_srd_codec` および `test_srd_linear`（`srdt_v3` 16 ケース + 全 `srd_v1` ケース）全項目 PASS（`kcoop` Decode・`h128_2pass` 単体 `rel_l2 = 0.000e+00`）。
+エクスポート成果物：`models/srdt/Muse-Glimmer-1.5-30B-SRDT-v3.2-4.175bpw/`（`srd_model.safetensors = 17.41 GiB`, `vision.safetensors = 3.5 GiB`, `avg_bpw = 4.17492`, 24 モジュール CPU ビット一致検証済）。`test_srd_codec` および `test_srd_linear`（`srdt_v3` 26 ケース + 全 `srd_v1` ケース）全項目 PASS（`kcoop` Decode・`gemmd` LDS permute・`h128_2pass` SwiGLU・Sandwich `multi4` 単体 `rel_l2 = 0.000e+00` 0-ULP）。
 
-| 計測項目（1× R9700, `kv=bf16`, `LOGITS argmax=24` 完全一致） | **SRDT-v3.2 (`kcoop` + `Super64` + `h128_2pass`)** | SRDT-v3.1 初版（未最適化） | EXL3-INT8 (`mcu_decode` + `Int8W32 lm_head`) |
-|---|---:|---:|---:|
-| **`tg` Decode (`ctx=128, 64 tok`)** | **`28.30 tok/s`** (`35.34 ms/tok`) | `26.25 tok/s` (`38.09 ms`) | `33.72 tok/s` (`29.65 ms/tok`) |
-| **`pp 512` Prefill** | **`1,684.68 tok/s`** (`303.9 ms`) | `1,613.34 tok/s` (`317.4 ms`) | `2,567.51 tok/s` (`199.4 ms`) |
-| **`pp 2048` Prefill** | **`2,352.99 tok/s`** (`870.4 ms`) | — | `2,926.82 tok/s` (`699.7 ms`) |
-| **Arena VRAM (`tg` / `pp 512`)** | `18.86 GB` / `19.00 GB` *(BF16 `lm_head`)* | `18.86 GB` / `19.00 GB` | `17.89 GB` / `17.48 GB` *(Int8W32 `lm_head`)* |
+| 計測項目（1× R9700, `kv=bf16`, AB/BA 4-run 平均） | **SRDT-v3.2 最適化後 (`gemmd` + Fused Norm/Multi + `Int8W32 lm_head`)** | SRDT-v3.2 *(BF16 `lm_head` 参考)* | SRDT-v3.2 最適化前 (`Super64` + BF16 `lm_head`) | EXL3-INT8 (`mcu_decode` + `Int8W32 lm_head`) | **vs EXL3-INT8** |
+|---|---:|---:|---:|---:|---|
+| **`tg` Decode (`ctx=128, 64 tok`)** | **`35.24 tok/s`** (`28.38 ms/tok`, p50 `35.26`) | `33.06 tok/s` (`30.25 ms`) | `28.30 tok/s` (`35.34 ms`) | `33.72 tok/s` (`29.66 ms/tok`, p50 `33.76`) | **`+4.5%` 勝利（永続 MK 超え）** |
+| **`pp 512` Prefill (`runs=5` p50)** | **`2,563.78 tok/s`** (`199.71 ms`, min `199.15 ms`) | `2,558.7 tok/s` (`200.10 ms`) | `1,684.68 tok/s` (`303.9 ms`) | `2,587.23 tok/s` (`197.90 ms`) | **`-0.9%` 同等（初版比 `+52.2%`）** |
+| **`pp 2048` Prefill (`runs=5` p50)** | **`3,003.84 tok/s`** (`681.80 ms`, min `678.63 ms`) | `2,916.5 tok/s` (`702.2 ms`) | `2,352.99 tok/s` (`870.4 ms`) | `2,924.42 tok/s` (`700.33 ms`) | **`+2.7%` 勝利（`>3,000 tok/s` 到達）** |
+| **Arena VRAM (`tg` / `pp 512` / `pp 2048`)** | **`17.60 GB`** / `17.74 GB` / `18.31 GB` | `18.86 GB` / `19.00 GB` / `19.57 GB` | `18.86 GB` / `19.00 GB` / — | `17.89 GB` / `17.48 GB` / `18.06 GB` | **`tg -293 MB`・実行 WS `-179〜-189 MB`** |
 
-*(備考：`EXL3-INT8` は `lm_head` が `Int8W32` 量子化済み（`-1.3 GB` VRAM / `-2.1 ms/tok`）かつ Muse-Glimmer 専用メガカーネル `mcu_decode.hip`＋L2 常駐 `gemmd` 経路を使用している。`srdt_v3` の同経路対応は [srd_todo.md](./srd_todo.md) に記録。)*
+- **出力完全一致 & `shelf-bench quality` Teacher-Forced KLD 検証（`context=128, positions=128, kv=bf16`, `V=202,048`）**：
+  - **Greedy 64 トークン自己回帰生成（`context=512` `gemmd` + `64 tok` Decode, GSM8K）**：`unfused + BF16 lm_head` / `fused + BF16 lm_head` / `fused + Int8W32 lm_head` の全 3 条件で **`GREEDY_TOKEN_SUM = 806605` 完全一致**（`LOGITS argmax=24` も一致）。
+  - **`Int8W32 lm_head` vs `BF16 lm_head` 直接比較**：GSM8K（SHA-256 `53491419...6a1be`）`KL = 7.11e-6`, **`Top-1 = 100.0%`**, **`Top-5 = 100.0%`**；HumanEval（SHA-256 `63c8f6ff...db5b3a`）`KL = 1.23e-5`, **`Top-1 = 100.0%`**, `Top-5 = 99.84%`（劣化実質ゼロで `-1.26 GB` VRAM・`+2.2 tok/s`）。
+  - **対 公式 BF16 参照（`TP=4`）**：GSM8K で **`SRDT-v3.2: KL = 0.00727`** vs `EXL3-INT8: 0.00740`（`-1.7%` 優位）、HumanEval で **`SRDT-v3.2: KL = 0.10061` (`Top-1 92.19%`)** vs `EXL3-INT8: 0.12761` (`Top-1 91.41%`, **`-21.2%` 大勝**)。
 
 ---
 

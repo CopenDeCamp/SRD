@@ -12,21 +12,23 @@
 |---|---|---|
 | **Stage 1a–2** | `srdt3b/4b/5b` SWAR + 1-Launch 3-Band（GEMV / 1-Step WMMA / Dual-LDS / 2-Step Unpack） | **完了**：全 3 経路 `max_abs_err = 0`、`M=1: 3.95×` / `M=16..128: 1.70–2.85×` / `M=2048: 1.66× BF16`（最大 `200.8 TOPS`）。 |
 | **Stage 3** | `src/srdt/` 本番統合＋全 52 層スキャン＋2 階層ラグランジュ動的ビット配分器＋v3.1 コーデック（`2-mul24`・単一入れ子 `Tp[4096]`・`5b` 24b-Mealy `29.47 dB`・Unsigned B・`sv_row_balance`） | **完了**：`tests/test_srdt_trellis.py` `13 passed`、`5b` `29.47 dB`（EXL3-INT8 5b 比 `+0.38 dB`）。 |
-| **Stage 4 (v3.2)** | **`h128_2pass` 純直交 A8（`o_proj/down_proj`）＋`Muse-Glimmer-1.5-30B` 本番 `4.1749 bpw` 焼き上げ＋クリーン 512K QAD＋`srdt_v3` エクスポート＋`shelf` (`feat/srd_quant`) 統合＆実機検証** | **完了・完全勝利確定**：未接触 `ood_final` **4/4 ドメイン完勝**（`KLD 0.01946` vs EXL3-INT8 `0.02017` / EXL3-W4A16 `0.01970`）、`ood_select_v2` **`0.01045`** vs `0.01092` / `0.01084`。`shelf` `test_srd_codec` / `test_srd_linear` 全通過、`tg 28.30` / `pp512 1,685` / `pp2048 2,353 tok/s`（`LOGITS argmax=24` 一致）。 |
+| **Stage 4 (v3.2)** | **`h128_2pass` 純直交 A8（`o_proj/down_proj`）＋`Muse-Glimmer-1.5-30B` 本番 `4.1749 bpw` 焼き上げ＋クリーン 512K QAD＋`srdt_v3` エクスポート＋`shelf` (`feat/srd_quant`) 統合＆推論高速化** | **完了・精度＆速度＆VRAM 全面勝利確定**：未接触 `ood_final` **4/4 ドメイン完勝**（`KLD 0.01946` vs EXL3-INT8 `0.02017` / EXL3-W4A16 `0.01970`）、`ood_select_v2` **`0.01045`** vs `0.01092` / `0.01084`。R9700 AB/BA 実測でも **`tg 35.24 tok/s`**（vs EXL3 `33.72`, **`+4.5%`**）・**`pp512 2,563.8 tok/s`**（初版比 `+52.2%`, EXL3 同等）・**`pp2048 3,003.8 tok/s`**（vs EXL3 `2,924.4`, **`+2.7%`**）・**Arena `17.60 GB`**（vs EXL3 `17.89 GB`, `-293 MB`）。 |
 
 ---
 
-## 2. 次フェーズ残タスク（推論速度の EXL3 超え＆横展開）
+## 2. 次フェーズ残タスク（横展開・低ビット帯）
 
-### 2.1 `shelf`（`feat/srd_quant`）`srdt_v3` 推論速度の EXL3 超え最適化
-現在 `SRDT-v3.2` は精度で `EXL3-W4A16` すら上回ったが、R9700 E2E 速度は `EXL3-INT8`（専用 `mcu_decode.hip` メガカーネル＋L2 常駐 `gemmd`＋`Int8W32 lm_head`）に対し `tg 28.30 vs 33.72 tok/s`・`pp512 1,685 vs 2,568 tok/s` の伸びしろがある：
+### 2.1 `shelf`（`feat/srd_quant`）`srdt_v3` 推論速度の EXL3 超え最適化（完了）
+5 項目のシリコン最適化により、`SRDT-v3.2` は精度だけでなく Decode・長文 Prefill・Arena VRAM でも `EXL3-INT8`（永続 `mcu_decode` メガカーネル）を上回った：
 
-- [ ] **`srdt_v3` L2 常駐 Producer-Consumer `gemmd` Prefill（`srdt_v3_prefill_gemmd_kernel`）**
-  - 現行 `Super64` の `wshuf` HBM 書き戻し＋再読込（30B で計 ~50 GB 余分な HBM トラフィック）を廃止し、`srd_prefill_gemmd_kernel` 同様の L2 キャッシュ内 128 行タイル展開へ移行して `pp512 >= 2,600 tok/s` / `pp2048 >= 3,000 tok/s` を狙う。
-- [ ] **`srdt_v3` 向け `muse_glimmer` Fused Norm+QKV / GateUp（`direct_forward.hip` / `mcu_decode.hip`）**
-  - 同一 `su` を共有する `q/k/v/gate`（4 射影）と `mlp.gate/up`（2 射影）の入力量子化を 1 回へ集約＋RMSNorm 融合し、1 層あたりカーネル起動数を大幅削減する。
-- [ ] **任意：`lm_head` の `Int8W32` 量子化オプション**
-  - `shelf` ロード時（`--quantize-lm-head-int8-w32`）での適用により `-1.3 GB` VRAM ＆ `-2.1 ms/tok` Decode 短縮を確認し、KLD 劣化ゼロの範囲で有効化する。
+- [x] **`srdt_v3` L2/L3 常駐 Producer-Consumer `gemmd` / `splitk` Prefill ＋ レジスタ内 `H32` 融合 ＋ `row_perm` 後段吸収**
+  - `Super64` の ~50 GB HBM 往復と `tmp_accum` / `srd_output_unrot_perm_kernel` を全廃し、後段 Norm / SwiGLU LDS で `row_perm` を吸収。`pp512: 1,684.7 → 2,563.8 tok/s` (`+52.2%`)、**`pp2048: 2,353.0 → 3,003.8 tok/s` (`+27.7%`, EXL3 超え)**、実行 WS `-179〜-189 MB`。
+- [x] **バンク競合ゼロ（`pad128`, `kBlockStride=130`）・32-Wave・Pass-2 VGPR 直保持 `srd_input_rotate_quant_2pass_kernel`**
+  - `B=32/156` の 32-way / 16-way LDS バンク競合と 2 回目の LDS 往復を解消し、CU Wave 占有率を 25% → 100% へ引き上げ。
+- [x] **`muse_glimmer` Sandwich `PostNorm + ResAdd + PreNorm + SharedRotateQuant`（`K <= 8192`）＋ Grouped `srdt_v3_decode_m1_kcoop_multi_kernel`（`M <= 4`）**
+  - 1 層 12 起動だった Norm/ResAdd/1-pass Quant を 2 起動へ統合し、`q/k/v/gate`（272 CTA）および `mlp.gate/up`（1,248 CTA）を単一 Multi-GEMV へ束ねて KV 小行列尾波を解消（BF16 `lm_head` のまま `tg: 28.30 → 33.06 tok/s`, `+16.8%`）。
+- [x] **量子化 `Muse-Glimmer` チェックポイント向け `lm_head` 自動 `Int8W32` 圧縮（`store.is_quantized()`）**
+  - GSM8K `KL = 7.11e-6` (`Top-1 100%`)・HumanEval `KL = 1.23e-5` (`Top-1 100%`)・Greedy 64 tok 完全一致を確認のうえ有効化。**`tg: 35.24 tok/s`**（EXL3 `33.72` 比 `+4.5%`）、Arena VRAM **`17.60 GB`**（`-1.26 GB`）。
 
 ### 2.2 他モデル展開・低ビット帯・フォーマット整備
 - [ ] **125B MoE（`TP=2`, `K_shard = 320`, `had_k = 64`）E2E 検証**
