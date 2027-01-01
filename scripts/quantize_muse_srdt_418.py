@@ -43,10 +43,12 @@ from srdt.ldlq import block_ldl
 from srdt.numeric import sum64, sum64_rows
 from srdt.pipeline_qad import chunked_lm_head_kl_backward, run_1f1b_pipeline_step
 from srdt.rotation import (
+    apply_hadamard_2pass_right_f64,
     apply_hadamard_left_f64,
     apply_hadamard_right_f64,
     make_sign_vector,
     rotate_hessian,
+    rotate_hessian_2pass,
     sylvester_hadamard,
 )
 from srdt.trellis import (
@@ -196,11 +198,16 @@ def quantize_3band_module_ldlq(
             W_hat_i8 = torch.empty((N, K), dtype=torch.int8, device=dev)
             E_raw = torch.zeros_like(W_loc)
 
-            # Allocate reusable DP buffers & packed output buffers (B_cap=128 for 2 waves/CU on 64-CU R9700)
-            B_cap = 128
-            cost0 = torch.empty((B_cap, 65536), dtype=torch.int32, device=dev)
-            cost1 = torch.empty((B_cap, 65536), dtype=torch.int32, device=dev)
-            bp_all = torch.empty((256, B_cap, 4096), dtype=torch.uint8, device=dev)
+            # Asymmetric DP buffers: 3b/4b keep 16b-Moore (B_cap=128, bp=4096); 5b uses 24b-Mealy (B_cap=32, bp=65536)
+            B_cap_4b = 128
+            B_cap_5b = 32
+            need_4b = (n_mid_tot > 0 and mid_mode in (3, 4)) or (n_base_tot > 0 and base_mode in (3, 4))
+            need_5b = (n_mid_tot > 0 and mid_mode == 5) or (n_base_tot > 0 and base_mode == 5)
+            max_b_cap = B_cap_4b if need_4b else (B_cap_5b if need_5b else 1)
+            cost0 = torch.empty((max_b_cap, 65536), dtype=torch.int32, device=dev)
+            cost1 = torch.empty((max_b_cap, 65536), dtype=torch.int32, device=dev)
+            bp_all_4b = torch.empty((256, B_cap_4b, 4096), dtype=torch.uint8, device=dev) if need_4b else None
+            bp_all_5b = torch.empty((256, B_cap_5b, 65536), dtype=torch.uint8, device=dev) if need_5b else None
 
             den_i8_all = torch.empty((n_den_tot, K), dtype=torch.int8, device=dev) if n_den_tot > 0 else None
 
@@ -233,20 +240,23 @@ def quantize_3band_module_ldlq(
                 n_rg = n_r // 32
                 x_q1 = (torch.round(2.0 * (blk_sub / sc_sub.unsqueeze(1))).to(torch.int32) + 2 * DITHER_BIAS).view(n_rg, 256, 4).contiguous()
                 p0, p1 = pt
-                for b0 in range(0, n_rg, B_cap):
-                    b1 = min(n_rg, b0 + B_cap)
+                b_cap = B_cap_5b if mode == 5 else B_cap_4b
+                bp_buf = bp_all_5b if mode == 5 else bp_all_4b
+                assert bp_buf is not None
+                for b0 in range(0, n_rg, b_cap):
+                    b1 = min(n_rg, b0 + b_cap)
                     rc = lib.srdt_encode_batch(
-                        mode, ctx.k_grid,
+                        mode, ctx.k_grid, ctx.kb,
                         x_q1[b0:b1].data_ptr(), ctx.grid_d.data_ptr(), ctx.axis_d.data_ptr(),
                         ctx.tp_i8x4_d.data_ptr(), ctx.tp_biased_d.data_ptr(),
-                        cost0.data_ptr(), cost1.data_ptr(), bp_all.data_ptr(),
+                        cost0.data_ptr(), cost1.data_ptr(), bp_buf.data_ptr(),
                         out_i8[b0:b1].data_ptr(),
                         p0[b0:b1].data_ptr(),
                         p1[b0:b1].data_ptr() if p1 is not None else 0,
                         b1 - b0, 256, st_ptr,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"srdt_encode_batch(mode={mode}) failed rc={rc}")
+                        raise RuntimeError(f"srdt_encode_batch(mode={mode}, kb={ctx.kb}) failed rc={rc}")
                 if mode == 3:
                     chunks["s3_st"][bj] = p0.reshape(n_r).cpu()
                     chunks["s3_pv"][bj] = p1.reshape(n_r, 2).cpu()
@@ -301,7 +311,7 @@ def quantize_3band_module_ldlq(
             row_scales_fp16 = row_scales.to(torch.float16).cpu()
 
         stream.synchronize()
-        del W_loc, L_loc, W_hat_i8, E_raw, cost0, cost1, bp_all, den_i8_all
+        del W_loc, L_loc, W_hat_i8, E_raw, cost0, cost1, bp_all_4b, bp_all_5b, den_i8_all
         torch.cuda.empty_cache()
 
     return {
@@ -344,6 +354,7 @@ class SRDTFrozenQADLinear(nn.Module):
         H32: torch.Tensor,
         device: torch.device,
         use_whitening: bool = True,
+        two_pass_h128: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
@@ -352,6 +363,7 @@ class SRDTFrozenQADLinear(nn.Module):
         self.H128 = H128
         self.H32 = H32
         self.use_whitening = bool(use_whitening)
+        self.two_pass_h128 = bool(two_pass_h128)
 
         self.register_buffer("W_rot_i8", w_rot_i8.to(device=device, dtype=torch.int8).contiguous())
         self.register_buffer("row_scales_base", row_scales.to(device=device, dtype=torch.float32))
@@ -379,18 +391,31 @@ class SRDTFrozenQADLinear(nn.Module):
             x_w = (x2d - self.mu.unsqueeze(0)) * su.unsqueeze(0)
         else:
             x_w = x2d * self.su_base.unsqueeze(0)
-        x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128)
+        x_rot = F.linear(x_w.reshape(M, K // 128, 128), self.H128).reshape(M, K)
+        if self.two_pass_h128:
+            B = K // 128
+            x_t = x_rot.reshape(M, B, 128).transpose(1, 2).contiguous().reshape(M, B, 128)
+            x_t_fp16 = x_t.clamp(-65504.0, 65504.0).to(dtype=torch.float16).to(dtype=torch.float32)
+            if torch.is_grad_enabled():
+                x_t = x_t + (x_t_fp16 - x_t).detach()
+            else:
+                x_t = x_t_fp16
+            x_rot = F.linear(x_t, self.H128).reshape(M, K)
 
-        # Pure A8 peak/127.0f with STE for QAD gradient flow (8-bit int * scale is bit-exact in BF16!)
+        # Hardware-exact PerToken A8 (single FP32 peak/127.0f scale per token across full K).
+        # Uses R9700 INT8xINT8 -> INT32 WMMA (torch._int_mm) so forward is 0-ULP identical to srd_trellis.hip & shelf!
         s8 = x_rot.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
-        a8_q = torch.round(torch.clamp(x_rot / s8, -127.0, 127.0)) * s8
-        if torch.is_grad_enabled():
-            a8 = (x_rot + (a8_q - x_rot).detach()).reshape(M, K).to(dtype=torch.bfloat16)
+        u = x_rot / s8
+        q_a = torch.round(torch.clamp(u, -127.0, 127.0))
+        if M > 16:
+            y_exact = torch._int_mm(q_a.to(torch.int8), self.W_rot_i8.t()).to(dtype=torch.float32)
         else:
-            a8 = a8_q.reshape(M, K).to(dtype=torch.bfloat16)
-
-        # Exact INT8 x A8 dot product -> multiply by per-row FP16 scale * (1 + row_scale_delta)
-        y_int = F.linear(a8, self.W_rot_i8.to(dtype=torch.bfloat16)).to(dtype=torch.float32)
+            y_exact = F.linear(q_a, self.W_rot_i8.to(dtype=torch.float32))
+        if torch.is_grad_enabled():
+            y_ste = F.linear(u.to(dtype=torch.bfloat16), self.W_rot_i8.to(dtype=torch.bfloat16)).to(dtype=torch.float32)
+            y_int = (y_ste + (y_exact - y_ste).detach()) * s8
+        else:
+            y_int = y_exact * s8
         rscale = self.row_scales_base * (1.0 + self.row_scale_delta)
         y_rot = y_int * rscale.unsqueeze(0)
 
@@ -550,14 +575,14 @@ def evaluate_ood_teachers_multigpu(
 
 
 def run_self_test() -> None:
-    """Fast 3-second sanity check: 3-band LDLQ quantization + SRDTFrozenQADLinear backward grad flow."""
+    """Fast 3-second sanity check: v3.1 3-band LDLQ quantization + PerToken A8 SRDTFrozenQADLinear parity & STE."""
     dev = torch.device("cuda:0")
     lib = load_srdt_lib()
     cb4_unit = np.load(CB4_UNIT_PATH)
     ctx_map = {
-        3: build_srdt_context(3, dev, k_grid=2),
-        4: build_srdt_context(4, dev, cb4_unit=cb4_unit, k_grid=2),
-        5: build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2),
+        3: build_srdt_context(3, dev, cb4_unit=cb4_unit, k_grid=2, kb=1),
+        4: build_srdt_context(4, dev, cb4_unit=cb4_unit, k_grid=2, kb=1),
+        5: build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2, kb=4),
     }
     N, K = 256, 256
     g = torch.Generator(device="cpu").manual_seed(42)
@@ -566,30 +591,66 @@ def run_self_test() -> None:
     L_d, _ = block_ldl(H, block_size=32, damp=0.01, math_mode="fast_fp32")
     st = torch.cuda.Stream(device=dev)
 
+    res_4b = None
     for fam, df, mf, ds in [("4b", 0.01, 0.20, 2), ("3b", 0.01, 0.15, 1), ("dense", 1.0, 0.0, 1)]:
         res = quantize_3band_module_ldlq(W, L_d, fam, df, mf, ds, ctx_map, lib, st)
+        if fam == "4b":
+            res_4b = res
         assert res["w_hat_i8"].shape == (N, K) and res["w_hat_i8"].dtype == torch.int8
         print(f"  [self-test] family={fam:<5s} shards={ds} bands={res['band_sizes']} eff_bpw={res['eff_bpw']:.3f} keys={list(res['payload_wm'].keys())}")
 
+    assert res_4b is not None
     H128 = sylvester_hadamard(128).to(dev, torch.float32)
     H32 = sylvester_hadamard(32).to(dev, torch.float32)
     for use_w in (True, False):
-        mod = SRDTFrozenQADLinear(
-            K, N, res["w_hat_i8"], res["row_scales"],
-            mu=torch.zeros(K), su_whitened=torch.ones(K), sv=torch.ones(N),
-            mean_bias=torch.zeros(N), inv_row_perm=torch.arange(N),
-            H128=H128, H32=H32, device=dev, use_whitening=use_w,
-        )
-        x = torch.randn((2, 16, K), device=dev, dtype=torch.bfloat16, requires_grad=True)
-        y = mod(x)
-        y.float().pow(2).mean().backward()
-        assert mod.row_scale_delta.grad is not None and mod.sv_delta.grad is not None
-        if use_w:
-            assert mod.su_delta.grad is not None and mod.mean_bias.grad is not None
-        else:
-            assert mod.su_delta.grad is None and mod.mean_bias.grad is None
-        assert x.grad is not None and torch.isfinite(x.grad).all()
-    print("  [self-test] SRDTFrozenQADLinear (use_whitening=True & False) forward + STE backward PASSED!", flush=True)
+        for tp2 in (False, True):
+            mod = SRDTFrozenQADLinear(
+                K, N, res_4b["w_hat_i8"], res_4b["row_scales"],
+                mu=torch.zeros(K), su_whitened=torch.ones(K), sv=torch.ones(N),
+                mean_bias=torch.zeros(N), inv_row_perm=torch.arange(N),
+                H128=H128, H32=H32, device=dev, use_whitening=use_w, two_pass_h128=tp2,
+            )
+            x = torch.randn((2, 16, K), device=dev, dtype=torch.bfloat16, requires_grad=True)
+            with torch.no_grad():
+                y_eval_f32 = mod(x.detach().float())
+                x2d = x.detach().reshape(-1, K).float()
+                x_rot = F.linear(x2d.reshape(-1, K // 128, 128), H128).reshape(-1, K)
+                if tp2:
+                    x_t = x_rot.reshape(-1, K // 128, 128).transpose(1, 2).contiguous().reshape(-1, K // 128, 128)
+                    x_t = x_t.clamp(-65504.0, 65504.0).to(torch.float16).to(torch.float32)
+                    x_rot = F.linear(x_t, H128).reshape(-1, K)
+                s8 = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+                qa_i32 = torch.round(torch.clamp(x_rot / s8, -127.0, 127.0)).to(torch.int32)
+                wi_i32 = res_4b["w_hat_i8"].to(dev, torch.int32)
+                y_i32 = (qa_i32.double() @ wi_i32.double().t()).float() * s8 * res_4b["row_scales"].to(dev, torch.float32).unsqueeze(0)
+                y_ref = F.linear(y_i32.reshape(-1, N // 32, 32), H32).reshape(2, 16, N)
+                max_diff = (y_eval_f32 - y_ref).abs().max().item()
+                assert max_diff < 1e-4, f"PerToken A8 hardware ref mismatch (tp2={tp2}): max_diff={max_diff}"
+            y = mod(x)
+            y.float().pow(2).mean().backward()
+            assert mod.row_scale_delta.grad is not None and mod.sv_delta.grad is not None
+            if use_w:
+                assert mod.su_delta.grad is not None and mod.mean_bias.grad is not None
+            else:
+                assert mod.su_delta.grad is None and mod.mean_bias.grad is None
+            assert x.grad is not None and torch.isfinite(x.grad).all()
+    print("  [self-test] SRDTFrozenQADLinear PerToken A8 (1-pass & 2-pass H128) exact parity + STE backward PASSED!", flush=True)
+
+
+def _stream_uses_2pass(stream_name: str, mode: str) -> bool:
+    if mode == "all":
+        return True
+    if mode == "od":
+        return stream_name in ("attn_out", "mlp_out")
+    return False
+
+
+def _mod_uses_2pass(mod_name: str, mode: str) -> bool:
+    if mode == "all":
+        return True
+    if mode == "od":
+        return ("o_proj" in mod_name) or ("down_proj" in mod_name)
+    return False
 
 
 def main() -> None:
@@ -603,10 +664,27 @@ def main() -> None:
     ap.add_argument("--cal-batch-size", type=int, default=4, help="Calibration forward mini-batch size (4 x 1024 = 4096 tok/batch)")
     ap.add_argument("--propagate-quant", action="store_true", help="Propagate quantized (Real A8) layer outputs to next layer (EXL3-style)")
     ap.add_argument("--no-whitening", action="store_true", help="Abolish A-side mean subtraction (mu/mean_bias) and sqrt(sigma) whitening (d_eff)")
+    ap.add_argument(
+        "--balance-mode",
+        type=str,
+        default="none",
+        choices=("none", "weight_only", "floor_macaq", "selective_macaq", "legacy_whiten"),
+        help="v3.1 OOD-safe channel balancing mode fused into su_fp16 (selective_macaq excludes o_proj & uses gentle [0.7,1.4] on attn_in)",
+    )
+    ap.add_argument("--sv-row-balance", action="store_true", help="Normalize intra-H32 32-row block RMS into sv (clip [0.25, 4.0])")
+    ap.add_argument(
+        "--two-pass-h128",
+        type=str,
+        default="none",
+        choices=("none", "od", "all"),
+        help="v3.2 orthogonal 2-pass H128 input transform scope (none, od=o_proj+down_proj, all)",
+    )
+    ap.add_argument("--kb-5b", type=int, default=16, choices=(4, 8, 16), help="Stratified Bucket DP width KB for 24b-Mealy srdt5b (4 for fast sweeps, 16 for final)")
     ap.add_argument("--eval-ood-teachers", type=str, default="", help="Optional cached OOD selection teachers .pt for Phase 2 & Phase 3 eval")
     ap.add_argument("--skip-legacy-eval", action="store_true", help="Skip legacy test/val16k eval (use --eval-ood-teachers only)")
     ap.add_argument("--teacher-shards", type=str, default=str(DEFAULT_TEACHER_SHARDS))
     ap.add_argument("--qad-steps", type=int, default=64, help="QAD optimizer steps (32 seqs x 1024 tok = 32K tok/step; 32 steps = 1M tok)")
+    ap.add_argument("--qad-lr-scale", type=float, default=1.0, help="Multiplier on default QAD learning rates (e.g. 0.35 for low-KLD v3.2 PTQ)")
     ap.add_argument("--eval-every", type=int, default=16, help="Eval interval in QAD steps (4 steps = 128K tok)")
     ap.add_argument("--qad-early-stop", action="store_true", help="Stop QAD immediately if OOD selection KLD degrades (overfitting guard)")
     ap.add_argument("--early-stop-tol", type=float, default=5e-5, help="KLD degradation tolerance before triggering early stop")
@@ -631,7 +709,17 @@ def main() -> None:
 
     plan = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
     assignments: Dict[str, Dict[str, Any]] = plan["assignments"]
-    print(f"=== SRD-Trellis Full 52L Quantization: plan={Path(args.plan_json).name} (target={plan['actual_bpw']:.4f} bpw) ===", flush=True)
+    balance_mode = "none" if (args.no_whitening and args.balance_mode == "legacy_whiten") else str(args.balance_mode)
+    use_legacy_whiten = (balance_mode == "legacy_whiten")
+    no_whiten_flag = not use_legacy_whiten
+    kb_5b = int(args.kb_5b)
+    two_pass_mode = str(args.two_pass_h128)
+    print(
+        f"=== SRD-Trellis v3.1/v3.2 Full 52L Quantization: plan={Path(args.plan_json).name} "
+        f"(target={plan['actual_bpw']:.4f} bpw, balance={balance_mode}, sv_row_bal={bool(args.sv_row_balance)}, "
+        f"two_pass_h128={two_pass_mode}, kb_5b={kb_5b}) ===",
+        flush=True,
+    )
 
     lib = load_srdt_lib()
     cb4_unit = np.load(CB4_UNIT_PATH)
@@ -640,9 +728,9 @@ def main() -> None:
     for g in range(n_gpus):
         dev = torch.device(f"cuda:{g}")
         ctx_by_gpu[g] = {
-            3: build_srdt_context(3, dev, k_grid=2),
-            4: build_srdt_context(4, dev, cb4_unit=cb4_unit, k_grid=2),
-            5: build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2),
+            3: build_srdt_context(3, dev, cb4_unit=cb4_unit, k_grid=2, kb=1),
+            4: build_srdt_context(4, dev, cb4_unit=cb4_unit, k_grid=2, kb=1),
+            5: build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2, kb=kb_5b),
         }
         streams_by_gpu[g] = torch.cuda.Stream(device=dev)
 
@@ -708,7 +796,7 @@ def main() -> None:
         print(
             f"[Phase 1] Preparing {cal_n_seqs} x {cal_seq_len} = {cal_total_tokens:,} calibration tokens "
             f"(corpus={corpus_path.name}, offset={cal_offset}, bs={cal_bs}, "
-            f"propagate_quant={bool(args.propagate_quant)}, no_whitening={bool(args.no_whitening)}, "
+            f"propagate_quant={bool(args.propagate_quant)}, balance={balance_mode}, sv_row_bal={bool(args.sv_row_balance)}, "
             f"CPU buf={cal_n_seqs*cal_seq_len*hidden_size*2/1e9:.2f} GB)...",
             flush=True,
         )
@@ -792,7 +880,8 @@ def main() -> None:
                     md["K"], md["N"], md["w_hat_i8"], md["row_scales"],
                     md["mu"], md["su_fp16"], md["sv"], md["mean_bias"], md["inv_perm"],
                     H128_by_dev[lg], H32_by_dev[lg], ldev,
-                    use_whitening=not bool(md.get("no_whitening", args.no_whitening)),
+                    use_whitening=not bool(md.get("no_whitening", no_whiten_flag)),
+                    two_pass_h128=bool(md.get("two_pass_h128", False)),
                 )
                 set_submodule(layer, m_name, qmod)
                 qad_mods[(l_idx, m_name)] = qmod
@@ -816,11 +905,15 @@ def main() -> None:
             for s_name, m_name in ALL_STREAM_MODS:
                 full_name = f"model.language_model.layers.{l_idx}.{m_name}"
                 target_tier = str(assignments[full_name]["tier"])
+                target_2pass = _mod_uses_2pass(m_name, two_pass_mode)
                 rmd = rrec["modules"].get(m_name)
                 if (
                     rmd is not None
+                    and str(rmd.get("codec_version", "")) == "srdt_v3.1"
                     and str(rmd["meta"]["tier"]) == target_tier
-                    and bool(rmd.get("no_whitening", False)) == bool(args.no_whitening)
+                    and str(rmd.get("balance_mode", "")) == balance_mode
+                    and bool(rmd.get("sv_row_balance", False)) == bool(args.sv_row_balance)
+                    and bool(rmd.get("two_pass_h128", False)) == target_2pass
                 ):
                     reused_mods[m_name] = rmd
                 else:
@@ -839,7 +932,8 @@ def main() -> None:
                         md["K"], md["N"], md["w_hat_i8"], md["row_scales"],
                         md["mu"], md["su_fp16"], md["sv"], md["mean_bias"], md["inv_perm"],
                         H128_by_dev[lg], H32_by_dev[lg], ldev,
-                        use_whitening=not bool(md.get("no_whitening", args.no_whitening)),
+                        use_whitening=not bool(md.get("no_whitening", no_whiten_flag)),
+                        two_pass_h128=bool(md.get("two_pass_h128", False)),
                     )
                     set_submodule(layer, m_name, qmod)
                     qad_mods[(l_idx, m_name)] = qmod
@@ -857,7 +951,8 @@ def main() -> None:
         acc: Dict[str, Dict[str, Any]] = {}
         hooks = []
         gram_alpha = 1.0 / float(cal_total_tokens)
-        use_whiten = not bool(args.no_whitening)
+        use_whiten = use_legacy_whiten
+        need_sumsq = use_whiten or (balance_mode in ("floor_macaq", "selective_macaq"))
         for s_name in needed_streams:
             def make_hook(sn: str):
                 def _hook(_mod: nn.Module, inp: Tuple[torch.Tensor, ...]) -> None:
@@ -874,13 +969,15 @@ def main() -> None:
                         }
                         if use_whiten:
                             st["sum"] = torch.zeros((K,), dtype=torch.float64, device=ldev)
+                        if need_sumsq:
                             st["sumsq"] = torch.zeros((K,), dtype=torch.float64, device=ldev)
                         acc[sn] = st
-                    if use_whiten:
-                        # Chunk sum64_rows in 1024-token slices so FP64 transient stays <= 125 MB even for K=15360
+                    if need_sumsq:
+                        # Chunk sum64_rows in 1024-token slices so FP64 transient stays <= 125 MB even for K=19968
                         for c0 in range(0, n_tok, 1024):
                             xt = x2d[c0:c0 + 1024].to(dtype=torch.float64).transpose(0, 1).contiguous()
-                            st["sum"] += sum64_rows(xt).to(ldev)
+                            if use_whiten:
+                                st["sum"] += sum64_rows(xt).to(ldev)
                             st["sumsq"] += sum64_rows(xt * xt).to(ldev)
                             del xt
                     xf32 = x2d.to(dtype=torch.float32)
@@ -895,7 +992,7 @@ def main() -> None:
             h.remove()
         t_cap = time.perf_counter() - t_l0
 
-        # Precompute per-stream Hessian (pure E[X^T X] when --no-whitening, else centered+whitened) & 32-col LDL factors
+        # Precompute per-stream Hessian & exact FP16 channel balance factors + 32-col LDL factors
         stream_prep: Dict[str, Dict[str, Any]] = {}
         for s_name in needed_streams:
             st = acc.pop(s_name)
@@ -903,6 +1000,21 @@ def main() -> None:
             K = int(st["K"])
             su_sign = make_sign_vector(K, 2026, f"L{l_idx}.{s_name}:u").to(dtype=torch.float64)
             gram = st["gram"] * (float(cal_total_tokens) / float(cnt))
+
+            sigma_w = None
+            w_med = 1.0
+            if balance_mode in ("weight_only", "floor_macaq") or (
+                balance_mode == "selective_macaq" and s_name != "attn_out"
+            ):
+                w_sq_acc = torch.zeros((K,), dtype=torch.float64)
+                w_rows_tot = 0
+                for m_stream in STREAM_GROUPS[s_name]:
+                    wm_t = get_submodule(layer, m_stream).weight.detach().to(device=ldev, dtype=torch.float64).t().contiguous()
+                    w_sq_acc += sum64_rows(wm_t * wm_t).cpu()
+                    w_rows_tot += int(wm_t.shape[1])
+                    del wm_t
+                sigma_w = torch.sqrt((w_sq_acc / float(max(w_rows_tot, 1))).clamp_min(1e-24))
+                w_med = max(float(torch.median(sigma_w).item()), 1e-8)
 
             if use_whiten:
                 mu64 = st["sum"].cpu() / float(cnt)
@@ -913,15 +1025,56 @@ def main() -> None:
                 d64 = torch.sqrt(sigma64.clamp_min(sigma_floor) / sigma_med)
                 su_fp16 = (su_sign / d64).clamp(-65504.0, 65504.0).to(dtype=torch.float16)
                 d_eff = su_sign / su_fp16.to(dtype=torch.float64)
+                t_eff = 1.0 / d_eff
                 del st
                 mu_d = mu64.to(device=ldev, dtype=torch.float32)
                 gram.addr_(mu_d, mu_d, alpha=-1.0)
                 inv_d = (1.0 / d_eff).to(device=ldev, dtype=torch.float32)
                 gram.mul_(inv_d[:, None]).mul_(inv_d[None, :])
                 del mu_d, inv_d
+            elif balance_mode == "weight_only":
+                del st
+                assert sigma_w is not None
+                mu64 = torch.zeros((K,), dtype=torch.float64)
+                t64 = torch.clamp(torch.pow(sigma_w / w_med, 0.5), 0.5, 2.5)
+                su_fp16 = (su_sign * t64).clamp(-65504.0, 65504.0).to(dtype=torch.float16)
+                t_eff = (su_fp16.to(torch.float64) * su_sign).clamp_min(1e-6)
+                d_eff = 1.0 / t_eff
+                t_d = t_eff.to(device=ldev, dtype=torch.float32)
+                gram.mul_(t_d[:, None]).mul_(t_d[None, :])
+                del t_d
+            elif balance_mode in ("floor_macaq", "selective_macaq"):
+                if balance_mode == "selective_macaq" and s_name == "attn_out":
+                    # o_proj has 1 head (128 dims) == 1 H128 block, so H128 cannot diffuse head outliers across heads!
+                    del st
+                    mu64 = torch.zeros((K,), dtype=torch.float64)
+                    t_eff = torch.ones((K,), dtype=torch.float64)
+                    d_eff = torch.ones((K,), dtype=torch.float64)
+                    su_fp16 = su_sign.to(dtype=torch.float16)
+                else:
+                    assert sigma_w is not None
+                    rms_x = torch.sqrt((st["sumsq"].cpu() / float(cnt)).clamp_min(1e-24))
+                    del st
+                    mu64 = torch.zeros((K,), dtype=torch.float64)
+                    x_med = max(float(torch.median(rms_x).item()), 1e-8)
+                    rms_x_fl = torch.clamp(rms_x, min=x_med)
+                    t_unnorm = torch.pow(sigma_w, 0.65) / torch.pow(rms_x_fl, 0.35)
+                    log_gm = sum64(torch.log(t_unnorm.clamp_min(1e-30))) / float(K)
+                    if balance_mode == "selective_macaq" and s_name == "attn_in":
+                        c_lo, c_hi = 0.70, 1.40  # Gentle clip on attn_in protects dense_i8 k_proj/v_proj row amax!
+                    else:
+                        c_lo, c_hi = 0.33, 2.50  # Full SwiGLU outlier suppression on mlp_in & mlp_out (down_proj)!
+                    t64 = torch.clamp(t_unnorm / math.exp(log_gm), c_lo, c_hi)
+                    su_fp16 = (su_sign * t64).clamp(-65504.0, 65504.0).to(dtype=torch.float16)
+                    t_eff = (su_fp16.to(torch.float64) * su_sign).clamp_min(1e-6)
+                    d_eff = 1.0 / t_eff
+                    t_d = t_eff.to(device=ldev, dtype=torch.float32)
+                    gram.mul_(t_d[:, None]).mul_(t_d[None, :])
+                    del t_d
             else:
                 del st
                 mu64 = torch.zeros((K,), dtype=torch.float64)
+                t_eff = torch.ones((K,), dtype=torch.float64)
                 d_eff = torch.ones((K,), dtype=torch.float64)
                 su_fp16 = su_sign.to(dtype=torch.float16)  # exact +/-1.0
 
@@ -930,14 +1083,24 @@ def main() -> None:
             del gram
             torch.cuda.empty_cache()
 
-            # Pick GPU with maximum free VRAM for rotate_hessian + block_ldl (handles 15360^2 FP64 fallback safely)
+            # Pick GPU with maximum free VRAM for rotate_hessian + block_ldl (handles 19968^2 FP64 fallback safely)
+            use_2pass = _stream_uses_2pass(s_name, two_pass_mode)
+            for g_c in range(n_gpus):
+                with torch.cuda.device(g_c):
+                    torch.cuda.empty_cache()
             ldl_gpu = max(range(n_gpus), key=lambda g: torch.cuda.mem_get_info(g)[0])
             ldl_dev = torch.device(f"cuda:{ldl_gpu}")
             with torch.cuda.device(ldl_dev):
-                H_rot = rotate_hessian(
-                    H_w_cpu.to(ldl_dev), su_sign.to(device=ldl_dev, dtype=torch.float32),
-                    128, device=ldl_dev, math_mode="fast_fp32",
-                ).to(ldl_dev, torch.float32)
+                if use_2pass:
+                    H_rot = rotate_hessian_2pass(
+                        H_w_cpu.to(ldl_dev), su_sign.to(device=ldl_dev, dtype=torch.float32),
+                        128, device=ldl_dev, return_device=True, math_mode="fast_fp32",
+                    ).to(ldl_dev, torch.float32)
+                else:
+                    H_rot = rotate_hessian(
+                        H_w_cpu.to(ldl_dev), su_sign.to(device=ldl_dev, dtype=torch.float32),
+                        128, device=ldl_dev, return_device=True, math_mode="fast_fp32",
+                    ).to(ldl_dev, torch.float32)
                 H_rot_cpu = H_rot.cpu()
                 L0, _ = block_ldl(H_rot, block_size=32, damp=0.01, math_mode="fast_fp32")
                 L0_cpu = L0.cpu()
@@ -949,6 +1112,8 @@ def main() -> None:
                 "su_sign": su_sign,
                 "su_fp16": su_fp16.to(torch.float32),
                 "d_eff": d_eff,
+                "t_eff": t_eff,
+                "two_pass_h128": use_2pass,
                 "H_w": H_w_cpu,
                 "H_rot": H_rot_cpu,
                 "L0": L0_cpu,
@@ -958,17 +1123,25 @@ def main() -> None:
             with torch.cuda.device(g):
                 torch.cuda.empty_cache()
 
-        # Assign the 8 modules across 4 GPUs (balanced compute: 3 big MLPs on GPUs 1,2,3 + 5 Attns on GPU 0!)
-        gpu_assign = {
-            "self_attn.q_proj": 0,
-            "self_attn.k_proj": 0,
-            "self_attn.v_proj": 0,
-            "self_attn.gate_proj": 0,
-            "self_attn.o_proj": 0,
-            "mlp.gate_proj": 1,
-            "mlp.up_proj": 2,
-            "mlp.down_proj": 3,
-        }
+        # Dynamically balance the 8 modules across 4 GPUs by estimated Viterbi DP cost (LPT makespan scheduling!)
+        def _est_mod_cost(m_name: str) -> float:
+            asgn = assignments[f"model.language_model.layers.{l_idx}.{m_name}"]
+            p = float(asgn["params"])
+            fam = str(asgn["family"])
+            if fam == "dense":
+                return p * 0.05
+            df = float(asgn["dense_frac"])
+            mf = float(asgn["mid_frac"])
+            bf = max(0.0, 1.0 - df - mf)
+            mid_mult = (3.38 * (kb_5b / 4.0)) if fam == "4b" else 1.0
+            return p * (0.05 * df + mid_mult * mf + 1.0 * bf)
+
+        gpu_loads = [0.0] * n_gpus
+        jobs_by_gpu: Dict[int, List[Tuple[str, str]]] = {g: [] for g in range(n_gpus)}
+        for s_name, m_name in sorted(changed_stream_mods, key=lambda sm: -_est_mod_cost(sm[1])):
+            best_g = min(range(n_gpus), key=lambda g: gpu_loads[g])
+            jobs_by_gpu[best_g].append((s_name, m_name))
+            gpu_loads[best_g] += _est_mod_cost(m_name)
 
         # Snapshot original weights ONLY for changed modules so workers have clean access
         orig_weights_cpu = {m_name: get_submodule(layer, m_name).weight.detach().to(torch.float32).cpu() for _, m_name in changed_stream_mods}
@@ -990,6 +1163,9 @@ def main() -> None:
                     if use_whiten:
                         mean_bias = sum64_rows(W_orig.to(torch.float64) * sp["mu64"].to(wdev).unsqueeze(0)).to(torch.float32).cpu()
                         W_pre = W_orig * sp["d_eff"].to(wdev, torch.float32).unsqueeze(0)
+                    elif balance_mode in ("weight_only", "floor_macaq", "selective_macaq"):
+                        mean_bias = torch.zeros((N,), dtype=torch.float32)
+                        W_pre = W_orig / sp["t_eff"].to(wdev, torch.float32).unsqueeze(0)
                     else:
                         mean_bias = torch.zeros((N,), dtype=torch.float32)
                         W_pre = W_orig
@@ -1006,10 +1182,23 @@ def main() -> None:
                     inv_perm[row_perm] = np.arange(N, dtype=np.int64)
 
                     W_perm = W_pre.index_select(0, torch.from_numpy(row_perm).to(wdev))
-                    sv_f32 = make_sign_vector(N, 2026, f"L{l_idx}.{m_name}:v").to(wdev, torch.float32)
-                    W_rot = W_perm * sv_f32.unsqueeze(1) * sp["su_sign"].to(wdev, torch.float32).unsqueeze(0)
+                    sv_sign = make_sign_vector(N, 2026, f"L{l_idx}.{m_name}:v").to(wdev, torch.float32)
+                    if args.sv_row_balance:
+                        r_rms = torch.sqrt(sum64_rows(W_perm.to(torch.float64).pow(2)) / float(K)).to(wdev, torch.float32).clamp_min(1e-8)
+                        r_blk = r_rms.view(N // 32, 32)
+                        r_med = r_blk.median(dim=1, keepdim=True).values.clamp_min(1e-8)
+                        sv_mag = torch.clamp(r_blk / r_med, 0.25, 4.0).reshape(N)
+                        sv_fp16 = (sv_sign * sv_mag).to(torch.float16)
+                    else:
+                        sv_fp16 = sv_sign.to(torch.float16)
+                    sv_f32 = sv_fp16.to(torch.float32)
+
+                    W_rot = (W_perm / sv_f32.unsqueeze(1)) * sp["su_sign"].to(wdev, torch.float32).unsqueeze(0)
                     W_rot = apply_hadamard_left_f64(W_rot, 32, device=wdev, math_mode="fast_fp32")
-                    W_rot = apply_hadamard_right_f64(W_rot, 128, device=wdev, math_mode="fast_fp32").contiguous()
+                    if sp["two_pass_h128"]:
+                        W_rot = apply_hadamard_2pass_right_f64(W_rot, 128, device=wdev, math_mode="fast_fp32").contiguous()
+                    else:
+                        W_rot = apply_hadamard_right_f64(W_rot, 128, device=wdev, math_mode="fast_fp32").contiguous()
 
                     qres = quantize_3band_module_ldlq(
                         W_rot, sp["L0"],
@@ -1025,17 +1214,28 @@ def main() -> None:
                     # Exact FP64 sum64 W-SQNR & H-OutSQNR (from exact INT8 * FP16 row_scales)
                     w_hat_f32 = qres["w_hat_i8"].to(wdev, torch.float32) * qres["row_scales"].to(wdev, torch.float32).unsqueeze(1)
                     df = W_rot - w_hat_f32
+                    if args.sv_row_balance:
+                        W_eval = apply_hadamard_left_f64(W_rot, 32, device=wdev, math_mode="fast_fp32") * sv_f32.unsqueeze(1)
+                        df_eval = apply_hadamard_left_f64(df, 32, device=wdev, math_mode="fast_fp32") * sv_f32.unsqueeze(1)
+                    else:
+                        W_eval = W_rot
+                        df_eval = df
                     H_rot_d = sp["H_rot"].to(wdev)
-                    lsig = sum64(sum64_rows(((W_rot @ H_rot_d) * W_rot).to(torch.float64)))
-                    lerr = sum64(sum64_rows(((df @ H_rot_d) * df).to(torch.float64)))
-                    lwsig = sum64(sum64_rows(W_rot.to(torch.float64) ** 2))
-                    lwerr = sum64(sum64_rows(df.to(torch.float64) ** 2))
+                    lsig = sum64(sum64_rows(((W_eval @ H_rot_d) * W_eval).to(torch.float64)))
+                    lerr = sum64(sum64_rows(((df_eval @ H_rot_d) * df_eval).to(torch.float64)))
+                    lwsig = sum64(sum64_rows(W_eval.to(torch.float64) ** 2))
+                    lwerr = sum64(sum64_rows(df_eval.to(torch.float64) ** 2))
                     h_sqnr = 10.0 * math.log10(max(lsig, 1e-30) / max(lerr, 1e-30))
                     w_sqnr = 10.0 * math.log10(max(lwsig, 1e-30) / max(lwerr, 1e-30))
 
                     out_dict[m_name] = {
                         "N": N, "K": K,
+                        "codec_version": "srdt_v3.1",
                         "no_whitening": not use_whiten,
+                        "balance_mode": balance_mode,
+                        "sv_row_balance": bool(args.sv_row_balance),
+                        "two_pass_h128": bool(sp["two_pass_h128"]),
+                        "kb_5b": kb_5b,
                         "w_hat_i8": qres["w_hat_i8"],
                         "row_scales": qres["row_scales"],
                         "payload_wm": qres["payload_wm"],
@@ -1047,20 +1247,21 @@ def main() -> None:
                         "meta": {
                             "layer": l_idx, "module": m_name, "params": N * K,
                             "tier": str(asgn["tier"]), "family": qres["family"],
+                            "codec_version": "srdt_v3.1",
                             "no_whitening": not use_whiten,
+                            "balance_mode": balance_mode,
+                            "sv_row_balance": bool(args.sv_row_balance),
+                            "two_pass_h128": bool(sp["two_pass_h128"]),
+                            "kb_5b": kb_5b,
                             "band_sizes": qres["band_sizes"],
                             "eff_bpw": round(qres["eff_bpw"], 4),
                             "w_sqnr_db": round(w_sqnr, 3),
                             "h_sqnr_db": round(h_sqnr, 3),
                         },
                     }
-                    del W_orig, W_pre, W_perm, W_rot, w_hat_f32, df, H_rot_d, sv_f32
+                    del W_orig, W_pre, W_perm, W_rot, w_hat_f32, df, W_eval, df_eval, H_rot_d, sv_sign, sv_fp16, sv_f32
                     torch.cuda.empty_cache()
             return out_dict
-
-        jobs_by_gpu: Dict[int, List[Tuple[str, str]]] = {g: [] for g in range(n_gpus)}
-        for s_name, m_name in changed_stream_mods:
-            jobs_by_gpu[gpu_assign[m_name]].append((s_name, m_name))
 
         layer_mods: Dict[str, Dict[str, Any]] = dict(reused_mods)
         reused_mods.clear()
@@ -1083,7 +1284,8 @@ def main() -> None:
                 md["K"], md["N"], md["w_hat_i8"], md["row_scales"],
                 md["mu"], md["su_fp16"], md["sv"], md["mean_bias"], md["inv_perm"],
                 H128_by_dev[lg], H32_by_dev[lg], ldev,
-                use_whitening=not bool(md.get("no_whitening", args.no_whitening)),
+                use_whitening=not bool(md.get("no_whitening", no_whiten_flag)),
+                two_pass_h128=bool(md.get("two_pass_h128", False)),
             )
             set_submodule(layer, m_name, qmod)
             qad_mods[(l_idx, m_name)] = qmod
@@ -1162,13 +1364,19 @@ def main() -> None:
             )
 
     report: Dict[str, Any] = {
+        "codec_version": "srdt_v3.1",
+        "a8_mode": "per_token",
         "model": str(MODEL_PATH),
         "plan": str(args.plan_json),
         "corpus_path": str(args.corpus_path),
         "cal_offset": int(args.cal_offset),
         "cal_tokens": cal_total_tokens,
         "propagate_quant": bool(args.propagate_quant),
-        "no_whitening": bool(args.no_whitening),
+        "no_whitening": no_whiten_flag,
+        "two_pass_h128": two_pass_mode,
+        "balance_mode": balance_mode,
+        "sv_row_balance": bool(args.sv_row_balance),
+        "kb_5b": kb_5b,
         "actual_bpw": round(actual_bpw, 4),
         "mean_w_sqnr_db": round(mean_w_all, 3),
         "mean_h_sqnr_db": round(mean_h_all, 3),
@@ -1192,7 +1400,7 @@ def main() -> None:
     # =========================================================================
     print(
         f"\n[Phase 3] Starting Lightweight 4-GPU 1F1B QAD ({args.qad_steps} steps, eval_every={args.eval_every}, "
-        f"no_whitening={bool(args.no_whitening)}, early_stop={bool(args.qad_early_stop)}, payloads 100% FROZEN)...",
+        f"no_whitening={no_whiten_flag}, balance={balance_mode}, early_stop={bool(args.qad_early_stop)}, payloads 100% FROZEN)...",
         flush=True,
     )
     for p in model.parameters():
@@ -1219,21 +1427,22 @@ def main() -> None:
             norm_named.append((name, mod.weight))
     p_norms = [p for _, p in norm_named]
 
+    lr_s = float(args.qad_lr_scale)
     param_groups = [
-        {"params": p_rs,    "lr": 3.0e-4, "weight_decay": 0.0},
-        {"params": p_sv,    "lr": 3.0e-4, "weight_decay": 0.0},
-        {"params": p_norms, "lr": 1.5e-4, "weight_decay": 0.0},
+        {"params": p_rs,    "lr": 3.0e-4 * lr_s, "weight_decay": 0.0},
+        {"params": p_sv,    "lr": 3.0e-4 * lr_s, "weight_decay": 0.0},
+        {"params": p_norms, "lr": 1.5e-4 * lr_s, "weight_decay": 0.0},
     ]
     if p_su:
-        param_groups.append({"params": p_su, "lr": 3.0e-4, "weight_decay": 0.0})
+        param_groups.append({"params": p_su, "lr": 3.0e-4 * lr_s, "weight_decay": 0.0})
     if p_bias:
-        param_groups.append({"params": p_bias, "lr": 1.0e-4, "weight_decay": 0.0})
+        param_groups.append({"params": p_bias, "lr": 1.0e-4 * lr_s, "weight_decay": 0.0})
     n_train = sum(p.numel() for g in param_groups for p in g["params"])
-    print(f"  Trainable zero-overhead params: {n_train:,} ({100*n_train/tot_params:.3f}% of text params)", flush=True)
+    print(f"  Trainable zero-overhead params: {n_train:,} ({100*n_train/tot_params:.3f}% of text params, lr_scale={lr_s:.3f})", flush=True)
 
     opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
     total_steps = int(args.qad_steps)
-    warmup = min(4, max(1, total_steps // 10))
+    warmup = min(4, max(2, total_steps // 8))
 
     def lr_lambda(step: int) -> float:
         if step < warmup:

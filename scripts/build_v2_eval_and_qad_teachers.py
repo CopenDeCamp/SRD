@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from srdt.numeric import sum64, sum64_rows
+from srdt.rotation import sylvester_hadamard
 from step3_muse_glimmer_scan import apply_muse_lm_head, logsoftmax64_rows, set_submodule
 from pass1_muse_glimmer_hybrid import precompute_teacher_topk_batched
 from eval_exl3_int8_4bpw import ALL_MODS, EXL3_MODEL_DIR, EXL3INT8Linear, decode_exl3_int8_gpu
@@ -135,38 +136,41 @@ def build_final_domains(tokenizer: Any, n_seqs: int = 16) -> Dict[str, List[torc
 
 
 def load_exl3_into_model(model: torch.nn.Module, dmap: Dict[str, int], n_layers: int, n_gpus: int) -> List[EXL3INT8Linear]:
-    idx = json.loads((EXL3_MODEL_DIR / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    wmap: Dict[str, str] = idx["weight_map"]
+    wm: Dict[str, str] = json.loads((EXL3_MODEL_DIR / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
     lm = model.model.language_model
-
-    def _load_tensors(prefix: str) -> Dict[str, torch.Tensor]:
-        out: Dict[str, torch.Tensor] = {}
-        by_file: Dict[str, List[str]] = {}
-        for k, fn in wmap.items():
-            if k.startswith(prefix + "."):
-                by_file.setdefault(fn, []).append(k)
-        for fn, keys in by_file.items():
-            with safe_open(str(EXL3_MODEL_DIR / fn), framework="pt", device="cpu") as f:
-                for k in keys:
-                    out[k[len(prefix) + 1 :]] = f.get_tensor(k)
-        return out
-
+    H128_by_dev = {g: sylvester_hadamard(128).to(device=f"cuda:{g}", dtype=torch.float32) for g in range(n_gpus)}
     exl3_mods: List[EXL3INT8Linear] = []
 
     def _decode_layer_gpu(gpu_id: int, layers_for_gpu: List[int]) -> List[EXL3INT8Linear]:
         dev = torch.device(f"cuda:{gpu_id}")
+        H128 = H128_by_dev[gpu_id]
         local_mods: List[EXL3INT8Linear] = []
-        with torch.cuda.device(dev):
-            for li in layers_for_gpu:
-                layer = lm.layers[li]
-                for m_name in ALL_MODS:
-                    prefix = f"model.language_model.layers.{li}.{m_name}"
-                    td = _load_tensors(prefix)
-                    w_i8, row_scales, suh, svh = decode_exl3_int8_gpu(td, dev)
-                    mod = EXL3INT8Linear(w_i8, row_scales, suh, svh, dev, real_a8=True)
-                    set_submodule(layer, m_name, mod)
-                    local_mods.append(mod)
-                torch.cuda.empty_cache()
+        handles: Dict[str, Any] = {}
+        try:
+            def _get(k: str) -> torch.Tensor:
+                fn = wm[k]
+                h = handles.get(fn)
+                if h is None:
+                    h = safe_open(str(EXL3_MODEL_DIR / fn), framework="pt", device="cpu")
+                    handles[fn] = h
+                return h.get_tensor(k)
+
+            with torch.cuda.device(dev):
+                for li in layers_for_gpu:
+                    layer = lm.layers[li]
+                    for m_name in ALL_MODS:
+                        pref = f"model.language_model.layers.{li}.{m_name}"
+                        tr = _get(f"{pref}.trellis")
+                        suh = _get(f"{pref}.suh")
+                        svh = _get(f"{pref}.svh")
+                        mult = int(_get(f"{pref}.mul1").item())
+                        q_i8 = decode_exl3_int8_gpu(tr, dev, mult=mult)
+                        mod = EXL3INT8Linear(q_i8, suh, svh, H128, dev, use_a8=True)
+                        set_submodule(layer, m_name, mod)
+                        local_mods.append(mod)
+                    torch.cuda.empty_cache()
+        finally:
+            handles.clear()
         return local_mods
 
     layers_by_gpu: Dict[int, List[int]] = {g: [] for g in range(n_gpus)}
@@ -277,24 +281,27 @@ def main() -> None:
     torch.cuda.empty_cache()
 
     # [3/4] Precompute Step 5 QAD 1M-token teacher shards (sidecar_v7 + ja-magpie ONLY)
-    print("\n[3/4] Precomputing Step 5 1M-token QAD teacher shards (sidecar_v7 + ja-magpie QA ONLY)...", flush=True)
-    qad_manifest = json.loads((QAD_CORPUS_U32.parent / "manifest.json").read_text())
-    n_qad = int(qad_manifest["total_seqs"])
-    qad_len = int(qad_manifest["seq_len"])
-    arr_qad = np.memmap(QAD_CORPUS_U32, dtype=np.uint32, mode="r").reshape(n_qad, qad_len)
-    qad_seqs = [torch.from_numpy(np.array(arr_qad[i], dtype=np.int64, copy=True)) for i in range(n_qad)]
-    with torch.no_grad():
-        precompute_teacher_topk_batched(
-            model,
-            qad_seqs,
-            batch_size=2,
-            top_k=64,
-            shard_dir=QAD_TEACHER_DIR,
-            shard_size=512,
-        )
-    del qad_seqs
-    gc.collect()
-    torch.cuda.empty_cache()
+    if (QAD_TEACHER_DIR / "teacher_shard_0000_0512.pt").is_file() and (QAD_TEACHER_DIR / "teacher_shard_0512_1024.pt").is_file():
+        print("\n[3/4] Step 5 1M-token QAD teacher shards already exist -> skipping.", flush=True)
+    else:
+        print("\n[3/4] Precomputing Step 5 1M-token QAD teacher shards (sidecar_v7 + ja-magpie QA ONLY)...", flush=True)
+        qad_manifest = json.loads((QAD_CORPUS_U32.parent / "manifest.json").read_text())
+        n_qad = int(qad_manifest["total_seqs"])
+        qad_len = int(qad_manifest["seq_len"])
+        arr_qad = np.memmap(QAD_CORPUS_U32, dtype=np.uint32, mode="r").reshape(n_qad, qad_len)
+        qad_seqs = [torch.from_numpy(np.array(arr_qad[i], dtype=np.int64, copy=True)) for i in range(n_qad)]
+        with torch.no_grad():
+            precompute_teacher_topk_batched(
+                model,
+                qad_seqs,
+                batch_size=2,
+                top_k=64,
+                shard_dir=QAD_TEACHER_DIR,
+                shard_size=512,
+            )
+        del qad_seqs
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # [4/4] Evaluate EXL3-INT8-4bpw (Real A8 & W4A16) on ood_select & ood_final
     if not exl3_ref_path.is_file():
@@ -308,7 +315,7 @@ def main() -> None:
         exl3_sel_a8 = evaluate_ood_teachers_multigpu(model, dmap, sel_doc, compute_full_ppl=True)
         exl3_fin_a8 = evaluate_ood_teachers_multigpu(model, dmap, fin_doc, compute_full_ppl=True)
         for m in exl3_mods:
-            m.real_a8 = False
+            m.use_a8 = False
         exl3_sel_a16 = evaluate_ood_teachers_multigpu(model, dmap, sel_doc, compute_full_ppl=True)
         exl3_fin_a16 = evaluate_ood_teachers_multigpu(model, dmap, fin_doc, compute_full_ppl=True)
 

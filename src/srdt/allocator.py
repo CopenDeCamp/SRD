@@ -31,26 +31,29 @@ class SRDTTierSpec:
     rel_err: float        # Empirical H-OutMSE multiplier relative to pure srdt4b = 1.0
 
 
-# Empirical H-OutMSE multipliers anchored to real Muse-Glimmer-1.5-30B (6 mods, 460M params):
-#   srdt3b base  (25.06 dB) -> 10^((31.04-25.06)/10) = 3.96
-#   srdt3b 3band (26.20 dB) -> 10^((31.04-26.20)/10) = 3.05
-#   srdt4b base  (31.04 dB) -> 1.00
-#   srdt4b 1%D   (31.39 dB) -> 0.922
-#   srdt4b 1D+20%5b (32.10 dB) -> 0.783
-#   srdt5b-A     (36.02 dB) -> 0.318
-#   srdt5b 2%D   (~36.8 dB) -> 0.265
-#   dense INT8   (48.7 dB)  -> 0.017
+# Empirical H-OutMSE multipliers anchored to real Muse-Glimmer-1.5-30B (v3.1 + sv_row_balance):
+#   With H32 sv_row_balance, 1%-2% Dense rows only gain +0.06..+0.17 dB (removed from Pareto hull),
+#   while 24b-Mealy srdt5b (0% Dense) gains +5.87 dB over srdt4b -> rel_err = 10^(-5.87/10) = 0.259!
+#   srdt3b base  (25.06 dB) -> 3.960
+#   srdt3b 3band (26.20 dB) -> 3.048
+#   srdt4b base  (0.00 dB)  -> 1.000
+#   srdt4b 1%D   (+0.06 dB) -> 0.986
+#   srdt4b 1D+12%5b (+0.49) -> 0.893
+#   srdt4b 1D+20%5b (+0.78) -> 0.835
+#   srdt5b       (+5.87 dB) -> 0.259
+#   srdt5b 2%D   (+6.04 dB) -> 0.249
+#   dense INT8   (+16.7 dB) -> 0.021
 DEFAULT_SRDT_TIERS: Tuple[SRDTTierSpec, ...] = (
     SRDTTierSpec("srdt3b",          "3b",    0.00, 0.00, 3.00, 3.960),
     SRDTTierSpec("srdt3b_1d15m",    "3b",    0.01, 0.15, 3.20, 3.236),
     SRDTTierSpec("srdt3b_2d20m",    "3b",    0.02, 0.20, 3.30, 3.048),
     SRDTTierSpec("srdt4b",          "4b",    0.00, 0.00, 4.00, 1.000),
-    SRDTTierSpec("srdt4b_1d",       "4b",    0.01, 0.00, 4.04, 0.922),
-    SRDTTierSpec("srdt4b_1d12m",    "4b",    0.01, 0.12, 4.16, 0.838),
-    SRDTTierSpec("srdt4b_1d20m",    "4b",    0.01, 0.20, 4.24, 0.783),
-    SRDTTierSpec("srdt5b",          "4b",    0.00, 1.00, 5.00, 0.318),
-    SRDTTierSpec("srdt5b_2d",       "4b",    0.02, 0.98, 5.06, 0.265),
-    SRDTTierSpec("dense_i8",        "dense", 1.00, 0.00, 8.00, 0.017),
+    SRDTTierSpec("srdt4b_1d",       "4b",    0.01, 0.00, 4.04, 0.986),
+    SRDTTierSpec("srdt4b_1d12m",    "4b",    0.01, 0.12, 4.16, 0.893),
+    SRDTTierSpec("srdt4b_1d20m",    "4b",    0.01, 0.20, 4.24, 0.835),
+    SRDTTierSpec("srdt5b",          "4b",    0.00, 1.00, 5.00, 0.259),
+    SRDTTierSpec("srdt5b_2d",       "4b",    0.02, 0.98, 5.06, 0.249),
+    SRDTTierSpec("dense_i8",        "dense", 1.00, 0.00, 8.00, 0.021),
 )
 
 
@@ -99,6 +102,7 @@ def allocate_srdt_bits(
     min_bpw_by_module: Optional[Dict[str, float]] = None,
     protect_kv_dense: bool = False,
     protected_min_bpw: float = 4.00,
+    no_3b: bool = False,
 ) -> Dict[str, Any]:
     """Allocate per-module SRD-Trellis tiers maximizing KLD reduction under ``target_bpw``.
 
@@ -107,11 +111,14 @@ def allocate_srdt_bits(
     """
     if not modules:
         raise ValueError("modules must be non-empty")
-    hull = _upper_convex_hull_tiers(tiers)
+    cand_tiers = [t for t in tiers if t.family != "3b"] if no_3b else list(tiers)
+    hull = _upper_convex_hull_tiers(cand_tiers)
     if not hull:
         raise ValueError("tiers produced an empty convex hull")
 
-    min_map = min_bpw_by_module or {}
+    min_map = dict(min_bpw_by_module or {})
+    if no_3b and "self_attn.o_proj" not in min_map:
+        min_map["self_attn.o_proj"] = 5.00
     total_params = sum(int(m.params) for m in modules)
     budget_bits = float(target_bpw) * float(total_params)
 
@@ -192,6 +199,7 @@ def allocate_srdt_bits(
     return {
         "target_bpw": float(target_bpw),
         "actual_bpw": round(avg_bpw, 5),
+        "no_3b": bool(no_3b),
         "total_params": total_params,
         "proxy_loss": round(total_loss, 6),
         "tier_counts": tier_counts,

@@ -1,4 +1,4 @@
-"""Tests for SRD-Trellis SWAR (srdt3b / srdt4b / srdt5b-A), 3-band kernels, and bit allocator."""
+"""Tests for SRD-Trellis v3.1 (single nested Tp[4096], 2-mul24>>16, 5b 24b-Mealy, Unsigned-B kernels)."""
 from __future__ import annotations
 
 import math
@@ -17,8 +17,6 @@ from srdt.allocator import (
 from srdt.ldlq import block_ldl
 from srdt.numeric import sum64, sum64_rows
 from srdt.trellis import (
-    SRDT_SHARED_SCALE,
-    SRDT_SHARED_SP,
     build_srdt_context,
     decode_srdt_reference_cpu,
     encode_srdt_matrix,
@@ -39,9 +37,9 @@ def srdt_contexts():
     dev = torch.device("cuda:0")
     cb4_unit = np.load(CB4_CACHE) if CB4_CACHE.is_file() else None
     lib = load_srdt_lib()
-    ctx3 = build_srdt_context(3, dev, k_grid=2)
+    ctx3 = build_srdt_context(3, dev, cb4_unit=cb4_unit, k_grid=2)
     ctx4 = build_srdt_context(4, dev, cb4_unit=cb4_unit, k_grid=2)
-    ctx5 = build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2)
+    ctx5 = build_srdt_context(5, dev, cb4_unit=cb4_unit, k_grid=2, kb=16)
     return lib, ctx3, ctx4, ctx5
 
 
@@ -50,60 +48,87 @@ def _np_payload(pay: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="HIP GPU required")
-@pytest.mark.parametrize("mode", [3, 4, 5])
-def test_srdt_encode_decode_cpu_gpu_bit_exact(srdt_contexts, mode: int):
+def test_srdt_single_nested_tp4096_shared_exact(srdt_contexts):
+    """All modes (3, 4, 5) MUST share the exact same 16 KiB Tp[4096] table with unique entries in [:256]."""
+    _, ctx3, ctx4, ctx5 = srdt_contexts
+    np.testing.assert_array_equal(ctx3.tp_biased_u32, ctx4.tp_biased_u32)
+    np.testing.assert_array_equal(ctx4.tp_biased_u32, ctx5.tp_biased_u32)
+    np.testing.assert_array_equal(ctx3.tp_i8, ctx4.tp_i8)
+    assert ctx4.tp_biased_u32.shape == (4096,)
+
+
+@pytest.mark.skipif(not HAS_GPU, reason="HIP GPU required")
+@pytest.mark.parametrize("mode,kb", [(3, 1), (4, 1), (5, 4), (5, 8), (5, 16)])
+def test_srdt_encode_decode_cpu_gpu_bit_exact(srdt_contexts, mode: int, kb: int):
     """GPU Encoder reconstructed int8 MUST match pure CPU reference decoder bit-for-bit."""
     lib, ctx3, ctx4, ctx5 = srdt_contexts
     ctx = {3: ctx3, 4: ctx4, 5: ctx5}[mode]
     dev = ctx.device
     N, K = 64, 128  # 2 row-groups x 4 col-blocks = 8 Wave32 tiles
-    g = torch.Generator(device="cpu").manual_seed(100 + mode)
+    g = torch.Generator(device="cpu").manual_seed(100 + mode * 17 + kb)
     W_unit = (torch.randn((N, K), generator=g, dtype=torch.float32) / ctx.base_scale).to(dev)
 
-    w_i8_gpu, pay_wm = encode_srdt_matrix(W_unit, ctx, lib=lib, pack_payload=True)
+    w_i8_gpu, pay_wm = encode_srdt_matrix(W_unit, ctx, lib=lib, pack_payload=True, kb=kb)
     assert pay_wm is not None
     w_i8_cpu = decode_srdt_reference_cpu(mode, _np_payload(pay_wm), ctx.tp_biased_u32, N, K)
     np.testing.assert_array_equal(w_i8_gpu.cpu().numpy(), w_i8_cpu)
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="HIP GPU required")
-def test_srdt_3band_4b_all_routes_bit_exact(srdt_contexts):
-    """4b-base 3-band (Dense + srdt5b-A + srdt4b): GEMV, WMMA, Dual-LDS 128x128 & 2-Step match CPU ref exactly."""
+def test_srdt_3band_4b_all_routes_and_boundaries_bit_exact(srdt_contexts):
+    """4b-base 3-band (Dense + srdt5b + srdt4b): GEMV (sk=1,4), WMMA (odd M, external/internal row_sum_a),
+    Dual-LDS 128x128 (mixed Dense+Trellis waves in one CTA, odd M=135) & 2-Step match CPU ref 0-ULP."""
     lib, _, ctx4, ctx5 = srdt_contexts
     dev = ctx4.device
-    n_den, n_5b, n_4b = 32, 64, 160  # N = 256 (all multiples of 32)
+    n_den, n_5b, n_4b = 32, 64, 160  # N = 256 -> CTA 0 has 1 Dense wave + 2 5b waves + 1 4b wave!
     N, K = n_den + n_5b + n_4b, 320  # K = 320 tests TP=2 K_shard=320 alignment too!
 
     g = torch.Generator(device="cpu").manual_seed(2026)
-    W_den_i8 = torch.randint(-127, 128, (n_den, K), generator=g, dtype=torch.int8).to(dev)
+    W_den_i8 = torch.randint(-128, 128, (n_den, K), generator=g, dtype=torch.int8).to(dev)
     W_5b_u = (torch.randn((n_5b, K), generator=g, dtype=torch.float32) / ctx5.base_scale).to(dev)
     W_4b_u = (torch.randn((n_4b, K), generator=g, dtype=torch.float32) / ctx4.base_scale).to(dev)
 
-    w5_i8, pay5 = encode_srdt_matrix(W_5b_u, ctx5, lib=lib, pack_payload=True)
+    w5_i8, pay5 = encode_srdt_matrix(W_5b_u, ctx5, lib=lib, pack_payload=True, kb=4)
     w4_i8, pay4 = encode_srdt_matrix(W_4b_u, ctx4, lib=lib, pack_payload=True)
     assert pay5 is not None and pay4 is not None
     payload = {**pack_dense_int8_wm(W_den_i8), **pay5, **pay4}
     W_full_i8 = torch.cat([W_den_i8, w5_i8, w4_i8], dim=0).to(torch.int64).cpu()
 
-    for route, M in [("gemv", 1), ("wmma", 16), ("wmma", 32), ("wmma", 64), ("wmma128", 128), ("2step", 32)]:
+    cases = [
+        ("gemv", 1, 1, False),
+        ("gemv", 1, 4, False),
+        ("wmma", 16, 1, False),
+        ("wmma", 19, 1, False),
+        ("wmma", 32, 1, True),
+        ("wmma", 64, 1, False),
+        ("wmma128", 128, 1, False),
+        ("wmma128", 135, 1, False),
+        ("wmma128", 135, 1, True),
+        ("2step", 32, 1, False),
+    ]
+    for route, M, sk, ext_rsum in cases:
         A_i8 = torch.randint(-64, 64, (M, K), generator=g, dtype=torch.int8).to(dev)
+        rsum = A_i8.to(torch.int32).sum(dim=1).to(torch.int32) if ext_rsum else None
         C_gpu = srdt_3band_matmul_i8(
-            A_i8, "4b", payload, (n_den, n_5b, n_4b), ctx4.tp_biased_d, lib=lib, force_route=route,
+            A_i8, "4b", payload, (n_den, n_5b, n_4b), ctx4.tp_biased_d,
+            row_sum_a_d=rsum, split_k=sk, lib=lib, force_route=route,
         )
         C_ref = (A_i8.to(torch.int64).cpu() @ W_full_i8.t()).to(torch.int32)
-        assert int((C_gpu.cpu() - C_ref).abs().max().item()) == 0, f"Mismatch on 4b route={route}, M={M}"
+        assert int((C_gpu.cpu() - C_ref).abs().max().item()) == 0, (
+            f"Mismatch on 4b route={route}, M={M}, sk={sk}, ext_rsum={ext_rsum}"
+        )
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="HIP GPU required")
-def test_srdt_3band_3b_all_routes_bit_exact(srdt_contexts):
-    """3b-base 3-band (Dense + srdt4b + srdt3b): GEMV, WMMA & 2-Step match CPU ref exactly."""
+def test_srdt_3band_3b_all_routes_single_tp4096_bit_exact(srdt_contexts):
+    """3b-base 3-band (Dense + srdt4b + srdt3b) using ONLY shared Tp[4096] matches CPU ref 0-ULP."""
     lib, ctx3, ctx4, _ = srdt_contexts
     dev = ctx4.device
     n_den, n_4b, n_3b = 32, 64, 160
     N, K = n_den + n_4b + n_3b, 320
 
     g = torch.Generator(device="cpu").manual_seed(2027)
-    W_den_i8 = torch.randint(-127, 128, (n_den, K), generator=g, dtype=torch.int8).to(dev)
+    W_den_i8 = torch.randint(-128, 128, (n_den, K), generator=g, dtype=torch.int8).to(dev)
     W_4b_u = (torch.randn((n_4b, K), generator=g, dtype=torch.float32) / ctx4.base_scale).to(dev)
     W_3b_u = (torch.randn((n_3b, K), generator=g, dtype=torch.float32) / ctx3.base_scale).to(dev)
 
@@ -113,11 +138,19 @@ def test_srdt_3band_3b_all_routes_bit_exact(srdt_contexts):
     payload = {**pack_dense_int8_wm(W_den_i8), **pay4, **pay3}
     W_full_i8 = torch.cat([W_den_i8, w4_i8, w3_i8], dim=0).to(torch.int64).cpu()
 
-    for route, M in [("gemv", 1), ("wmma", 16), ("wmma", 32), ("2step", 32)]:
+    for route, M, sk, ext_rsum in [
+        ("gemv", 1, 1, False),
+        ("gemv", 1, 4, False),
+        ("wmma", 16, 1, False),
+        ("wmma", 23, 1, True),
+        ("wmma", 32, 1, False),
+        ("2step", 32, 1, False),
+    ]:
         A_i8 = torch.randint(-64, 64, (M, K), generator=g, dtype=torch.int8).to(dev)
+        rsum = A_i8.to(torch.int32).sum(dim=1).to(torch.int32) if ext_rsum else None
         C_gpu = srdt_3band_matmul_i8(
             A_i8, "3b", payload, (n_den, n_4b, n_3b),
-            ctx4.tp_biased_d, tp3_biased_d=ctx3.tp_biased_d, lib=lib, force_route=route,
+            ctx4.tp_biased_d, row_sum_a_d=rsum, split_k=sk, lib=lib, force_route=route,
         )
         C_ref = (A_i8.to(torch.int64).cpu() @ W_full_i8.t()).to(torch.int32)
         assert int((C_gpu.cpu() - C_ref).abs().max().item()) == 0, f"Mismatch on 3b route={route}, M={M}"
@@ -137,12 +170,11 @@ def test_srdt_tp2_k640_split_exact_equivalence(srdt_contexts):
     W_5b = (torch.randn((n_5b, K), generator=g, dtype=torch.float32) / ctx5.base_scale).to(dev)
     W_4b = (torch.randn((n_4b, K), generator=g, dtype=torch.float32) / ctx4.base_scale).to(dev)
 
-    _, pay5 = encode_srdt_matrix(W_5b, ctx5, lib=lib, pack_payload=True)
+    _, pay5 = encode_srdt_matrix(W_5b, ctx5, lib=lib, pack_payload=True, kb=4)
     _, pay4 = encode_srdt_matrix(W_4b, ctx4, lib=lib, pack_payload=True)
     assert pay5 is not None and pay4 is not None
     full_pay = {**pack_dense_int8_wm(W_den), **pay5, **pay4}
 
-    # Slice along K/32 axis [0:10] and [10:20] -> exact TP=2 row-parallel shards (K_shard=320)
     w_half = K_half // 32
     left_pay = {k: v[:w_half].contiguous() for k, v in full_pay.items()}
     right_pay = {k: v[w_half:].contiguous() for k, v in full_pay.items()}
@@ -156,21 +188,19 @@ def test_srdt_tp2_k640_split_exact_equivalence(srdt_contexts):
 
 @pytest.mark.skipif(not HAS_GPU, reason="HIP GPU required")
 def test_srdt_gaussian_sqnr_and_ldlq_quality(srdt_contexts):
-    """Verify Gaussian SQNR gates (sum64 FP64) and anisotropic 32-col Block-LDLQ improvement."""
+    """Verify v3.1 Gaussian SQNR gates (sum64 FP64, 5b 24b-Mealy >= 29.40 dB) and Block-LDLQ gain."""
     lib, ctx3, ctx4, ctx5 = srdt_contexts
     dev = ctx4.device
     g = torch.Generator(device="cpu").manual_seed(2026)
     W = torch.randn((256, 256), generator=g, dtype=torch.float32).to(dev)  # 65,536 weights
     sig = sum64(W.double().pow(2))
 
-    sqnrs = {}
-    for mode, ctx, min_db in [(3, ctx3, 17.25), (4, ctx4, 23.35), (5, ctx5, 29.00)]:
-        w_i8, _ = encode_srdt_matrix(W / ctx.base_scale, ctx, lib=lib, pack_payload=False)
+    for mode, ctx, kb, min_db in [(3, ctx3, 1, 17.30), (4, ctx4, 1, 23.45), (5, ctx5, 4, 29.38), (5, ctx5, 16, 29.45)]:
+        w_i8, _ = encode_srdt_matrix(W / ctx.base_scale, ctx, lib=lib, pack_payload=False, kb=kb)
         w_hat = w_i8.float() * ctx.base_scale
         err = sum64((W.double() - w_hat.double()).pow(2))
         db = 10.0 * math.log10(sig / max(err, 1e-30))
-        sqnrs[mode] = db
-        assert db >= min_db, f"mode={mode} SQNR {db:.2f} dB < {min_db:.2f} dB"
+        assert db >= min_db, f"mode={mode} kb={kb} SQNR {db:.3f} dB < {min_db:.2f} dB"
 
     # Anisotropic Hessian 32-col Block-LDLQ check
     K = 256
@@ -183,7 +213,6 @@ def test_srdt_gaussian_sqnr_and_ldlq_quality(srdt_contexts):
     w_rtn, _, _ = quantize_matrix_srdt_ldlq(W, None, ctx4, lib=lib, pack_payload=False)
     w_ldl, _, pay_ldl = quantize_matrix_srdt_ldlq(W, L_d, ctx4, lib=lib, pack_payload=True)
     assert pay_ldl is not None
-    # Verify LDLQ packed payload matches returned w_ldl bit-for-bit via CPU ref!
     w_cpu = decode_srdt_reference_cpu(4, _np_payload(pay_ldl), ctx4.tp_biased_u32, 256, 256)
     e_rtn = sum64(sum64_rows((((W - w_rtn) @ H) * (W - w_rtn)).double()))
     e_ldl = sum64(sum64_rows((((W - w_ldl) @ H) * (W - w_ldl)).double()))
@@ -208,7 +237,6 @@ def test_dynamic_bit_allocator_pareto_and_budget():
     assert p40["actual_bpw"] <= 4.0001
     assert p42["actual_bpw"] <= 4.2001
     assert p42["proxy_loss"] <= p40["proxy_loss"] <= p38["proxy_loss"]
-    # High-density k/v must be upgraded to dense_i8 while easy L40.mlp.gate stays lower
     assert p40["assignments"]["L0.v_proj"]["eff_bpw"] == 8.0
     assert p40["assignments"]["L0.k_proj"]["eff_bpw"] == 8.0
     assert p40["assignments"]["L40.mlp.gate"]["eff_bpw"] < p40["assignments"]["L0.mlp.down"]["eff_bpw"]
@@ -225,3 +253,43 @@ def test_allocator_loads_real_muse30b_scan_if_present():
     assert plan["actual_bpw"] <= 4.0001
     assert plan["actual_bpw"] >= 3.98
     assert len(plan["assignments"]) == 416
+
+
+def test_h128_2pass_orthogonality_hessian_and_fp16_parity():
+    """Verify exact orthogonality, inner-product invariance, Hessian congruence, and FP16 LDS parity of 2-pass H128."""
+    from srdt.rotation import apply_hadamard_2pass_right_f64, make_sign_vector, rotate_hessian_2pass, sylvester_hadamard
+
+    g = torch.Generator(device="cpu").manual_seed(32026)
+    for N, K in ((64, 256), (32, 384)):  # B=2 and B=3 (non-power-of-two B, like B=156 for K=19968)
+        W = torch.randn((N, K), generator=g, dtype=torch.float64)
+        X = torch.randn((16, K), generator=g, dtype=torch.float64)
+        su = make_sign_vector(K, 2026, f"test_2pass_{K}").to(torch.float64)
+
+        W_rot = apply_hadamard_2pass_right_f64(W * su.unsqueeze(0), 128, math_mode="exact")
+        X_rot = apply_hadamard_2pass_right_f64(X * su.unsqueeze(0), 128, math_mode="exact")
+
+        # Exact inner-product preservation: W @ X^T == W_rot @ X_rot^T
+        y_ref = W @ X.t()
+        y_rot = W_rot @ X_rot.t()
+        assert float((y_ref - y_rot).abs().max().item()) < 1e-12
+
+        # Exact Hessian congruence: tr(W H W^T) == tr(W_rot H_rot W_rot^T) and H_rot == X_rot^T X_rot / M
+        H = (X.t() @ X) / float(X.shape[0])
+        H_rot = rotate_hessian_2pass(H, su, 128, math_mode="exact")
+        H_rot_direct = (X_rot.t() @ X_rot) / float(X.shape[0])
+        assert float((H_rot - H_rot_direct).abs().max().item()) < 1e-12
+        e_ref = sum64(sum64_rows((W @ H) * W))
+        e_rot = sum64(sum64_rows((W_rot @ H_rot) * W_rot))
+        assert abs(e_ref - e_rot) / max(abs(e_ref), 1e-30) < 1e-12
+
+        # FP16 LDS intermediate between Pass 1 and Pass 2 has >60 dB SQNR vs FP32
+        h128_f32 = sylvester_hadamard(128).to(torch.float32)
+        xf = (X * su.unsqueeze(0)).to(torch.float32)
+        B = K // 128
+        p1 = torch.nn.functional.linear(xf.reshape(16, B, 128), h128_f32).transpose(1, 2).contiguous().reshape(16, B, 128)
+        p2_f32 = torch.nn.functional.linear(p1, h128_f32).reshape(16, K)
+        p2_f16 = torch.nn.functional.linear(p1.to(torch.float16).to(torch.float32), h128_f32).reshape(16, K)
+        sig = sum64(p2_f32.double().pow(2))
+        err = sum64((p2_f32.double() - p2_f16.double()).pow(2))
+        sqnr_db = 10.0 * math.log10(sig / max(err, 1e-30))
+        assert sqnr_db > 60.0, f"FP16 LDS 2-pass SQNR too low: {sqnr_db:.2f} dB"

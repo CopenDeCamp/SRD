@@ -46,6 +46,7 @@ ALLOWED_HADAMARD_PAIRS: Tuple[Tuple[int, int], ...] = (
 
 __all__ = [
     "ALLOWED_HADAMARD_PAIRS",
+    "apply_hadamard_2pass_right_f64",
     "apply_hadamard_left_f64",
     "apply_hadamard_right_f64",
     "apply_input_rotation",
@@ -55,6 +56,7 @@ __all__ = [
     "resolve_hadamard_pair",
     "resolve_hadamard_size",
     "rotate_hessian",
+    "rotate_hessian_2pass",
     "rotate_weight",
     "sylvester_hadamard",
     "unrotate_weight",
@@ -188,6 +190,32 @@ def apply_hadamard_right_f64(
     blocks = x.reshape(m * (k // had), had).contiguous()
     out = fast_mm(blocks, h) if fast else mm64(blocks, h)
     return out.reshape(m, k).contiguous()
+
+
+def apply_hadamard_2pass_right_f64(
+    mat: torch.Tensor,
+    had: int = 128,
+    *,
+    device: Optional[torch.device | str] = None,
+    math_mode: str = "exact",
+) -> torch.Tensor:
+    """Apply 2-pass orthogonal right Hadamard ``T(X) = H_had(transpose_{B,had}(H_had(X)))``.
+
+    Pass 1 mixes within each ``had``-wide block; the block transpose ``(B, had) -> (had, B)``
+    flattens element ``(b, j)`` to ``j * B + b`` (strict orthogonal permutation); Pass 2 mixes
+    across blocks with a second ``H_had``. Applying ``T`` identically to rows of ``W`` and ``X``
+    preserves exact inner products ``<T(w), T(x)> = <w, x>`` with zero weight distortion.
+    """
+    had = int(had)
+    y1 = apply_hadamard_right_f64(mat, had, device=device, math_mode=math_mode)
+    if had <= 1:
+        return y1
+    m, k = int(y1.shape[0]), int(y1.shape[1])
+    b = k // had
+    y_t = y1.reshape(m, b, had).transpose(1, 2).contiguous().reshape(m, k)
+    dev_out = y1.device
+    del y1
+    return apply_hadamard_right_f64(y_t, had, device=dev_out, math_mode=math_mode)
 
 
 def apply_hadamard_left_f64(
@@ -522,6 +550,41 @@ def rotate_hessian(
     # Enforce exact symmetry against rounding asymmetry before Cholesky.
     out = (0.5 * (h_t + h_t.transpose(0, 1))).contiguous()
     del h_t
+    return out if return_device else out.to(device="cpu", dtype=torch.float64).contiguous()
+
+
+def rotate_hessian_2pass(
+    H: torch.Tensor,
+    su: Optional[torch.Tensor],
+    had_k: int = 128,
+    *,
+    device: Optional[torch.device | str] = None,
+    return_device: bool = False,
+    math_mode: str = "exact",
+) -> torch.Tensor:
+    """Transform input Hessian ``H' = Q_2pass^T (D_u H D_u) Q_2pass`` for 2-pass Hadamard.
+
+    Since ``T(Z) = Z Q_2pass`` acts on rows, applying ``T`` to rows of symmetric ``H_z``,
+    transposing, and applying ``T`` to rows again yields ``Q_2pass^T H_z Q_2pass`` exactly.
+    """
+    if H.ndim != 2 or int(H.shape[0]) != int(H.shape[1]):
+        raise ValueError(f"Expected square 2D Hessian [K, K], got shape {tuple(H.shape)}")
+    K = int(H.shape[0])
+    had_k = int(had_k)
+    dt = math_dtype(math_mode)
+    dev = _resolve_gemm_device(H, device, math_mode=math_mode)
+    h_t = H.detach().to(device=dev, dtype=dt).contiguous()
+    if su is None or had_k <= 1:
+        return h_t if return_device else h_t.to(device="cpu", dtype=torch.float64).contiguous()
+    su_t = su.detach().to(device=dev, dtype=dt).reshape(K)
+    h_t = h_t * su_t.reshape(K, 1)
+    h_t.mul_(su_t.reshape(1, K))
+    h_t = apply_hadamard_2pass_right_f64(h_t, had_k, device=dev, math_mode=math_mode)
+    h_t2 = h_t.transpose(0, 1).contiguous()
+    del h_t
+    h_t2 = apply_hadamard_2pass_right_f64(h_t2, had_k, device=dev, math_mode=math_mode)
+    out = (0.5 * (h_t2 + h_t2.transpose(0, 1))).contiguous()
+    del h_t2
     return out if return_device else out.to(device="cpu", dtype=torch.float64).contiguous()
 
 

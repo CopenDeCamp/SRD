@@ -1,17 +1,20 @@
-"""SRD-Trellis SWAR (v=16) unified codec, 3-band 1-launch RDNA 4 kernels, and CPU reference.
+"""SRD-Trellis v3.1 SWAR unified codec, single nested Tp[4096], RDNA 4 kernels, and CPU reference.
 
-Architecture summary
---------------------
+Architecture summary (v3.1)
+---------------------------
 * Tile size: ``32`` rows x ``32`` cols = ``1,024`` weights (``256`` quads) per independent
   continuous ``v=16`` trellis (matches RDNA 4 Wave32, 32-col Block-LDLQ, ``had_n=32``
   N-band alignment, and arbitrary TP ``K_shard`` multiples of 32 such as ``K_shard=320``).
-* Shared codebook: ``srdt4b`` and ``srdt5b-A`` share the exact same 16 KiB ``Tp[4096]``
-  codebook quantized at ``(SRDT_SHARED_SCALE=0.0320, SRDT_SHARED_SP=0.96)`` (0 B extra LDS).
-  ``srdt3b`` uses ``Tp_3b[256]`` (1 KiB LDS).
-* One single Word-Major ``[K/32, N]`` weight layout serves all three inference paths:
-  - ``M == 1``     : 1-launch 3-band Wave32 Decode GEMV (``v_dot4_i32_iu8``)
-  - ``1 < M <= 256``: 1-launch 3-band 1-step fused ``iu8`` WMMA (zero scratch)
-  - ``M > 256``    : 1-launch 3-band Unpack -> Row-Major INT8 + ``torch._int_mm`` W8A8
+* Single Nested 16 KiB ``Tp[4096]`` codebook shared across ALL bitrates (0 B extra LDS):
+  - ``srdt4b`` / ``srdt5b``: ``Tp[0..4095]`` quantized at ``(SRDT_SHARED_SCALE=0.0320, SRDT_SHARED_SP=0.96)``
+  - ``srdt3b``             : ``Tp[0..255]`` (256 unique entries nearest to 3b centroids @ ``0.0350, 0.85``)
+* Asymmetric Window + ``2-mul24 (>>16)`` Fast Byte-SWAR Dither (6 VALU / 4w):
+  - ``srdt3b`` / ``srdt4b``: 16-bit Moore window (``kb=1``, 1.0x fast encode, ``bp_all [256, B, 4096]``)
+  - ``srdt5b``             : 24-bit Mealy window (zero-mask ``alignbyte``, Stratified Bucket DP ``kb in {4, 8, 16}``)
+* One single Word-Major ``[K/32, N]`` weight layout serves all inference paths:
+  - ``M == 1``       : 1-launch 3-band Wave32 Unsigned-B Decode GEMV (``v_dot4_i32_iu8``, Split-K exact)
+  - ``1 < M <= 256`` : 1-launch 3-band 1-step fused Unsigned-B ``iu8`` WMMA (``v_permlanex16_b32``, zero scratch)
+  - ``M > 256``      : 1-launch 3-band Signed-B Unpack -> Row-Major INT8 + ``torch._int_mm`` W8A8
 """
 from __future__ import annotations
 
@@ -32,26 +35,93 @@ from .codec import (
     CACHE_DIR,
     DITHER_BIAS,
     HIPCC,
+    PACK_BIAS,
     build_srd_grid_lut,
     load_or_train_codebook,
-    pack_biased_tp_u32,
-    quantize_codebook,
 )
 from .numeric import sum64_rows
 from .srd3b_i8 import (
+    SRD3BI8_PRESETS,
     build_srd3b_i8_grid_lut,
     load_or_train_codebook_3b_i8,
 )
 
 PKG_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = PKG_ROOT.parents[1]
 TRELLIS_KERNEL_PATH = PKG_ROOT / "kernels" / "srd_trellis.hip"
+DEFAULT_CB4_UNIT_PATH = REPO_ROOT / "research/results/pass1_muse_glimmer_30b/srd4b_unit_cb_seed1103.npy"
 
-# Optimal large-sample (131k N(0,1)) shared Tp[4096] parameters for BOTH srdt4b & srdt5b-A.
+# Optimal large-sample (131k N(0,1)) shared Tp[4096] parameters for srdt3b/4b/5b.
 SRDT_SHARED_SCALE: float = float(np.float16(0.0320))
 SRDT_SHARED_SP: float = 0.96
+SRDT_3B_SCALE: float = float(SRD3BI8_PRESETS["raw0"]["scale_fp16"])
+SRDT_3B_SP: float = float(SRD3BI8_PRESETS["raw0"]["sp"])
+
+SRDT_KSALTS: Tuple[int, ...] = (
+    0x85EBCD, 0x0BD79A, 0x91C367, 0x17AF34,
+    0x9D9B01, 0x2386CE, 0xA9729B, 0x2F5E68,
+)
 
 _LIB_CACHE: Dict[str, ctypes.CDLL] = {}
+_NESTED_TP_CACHE: Dict[Tuple[str, float, float, float, float], Tuple[np.ndarray, np.ndarray]] = {}
 _BUILD_LOCK = threading.Lock()
+
+
+def build_nested_shared_tp4096(
+    cb4_unit: np.ndarray,
+    cb3_unit: np.ndarray,
+    scale4: float = SRDT_SHARED_SCALE,
+    sp4: float = SRDT_SHARED_SP,
+    scale3: float = SRDT_3B_SCALE,
+    sp3: float = SRDT_3B_SP,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Permute ``Tp[4096]`` so ``Tp[0..255]`` match 3b centroids while preserving the exact 4,096-point set.
+
+    Uses ascending sequential float64 coordinate sums for platform-deterministic distance tie-breaking.
+
+    Returns:
+        ``(tp_nested_i8 [4096, 4], tp_biased_u32 [4096])`` shared across ``mode = 3, 4, 5``.
+    """
+    sc4 = float(np.float16(scale4))
+    sc3 = float(np.float16(scale3))
+    key = (
+        hashlib.sha256(np.ascontiguousarray(cb4_unit, dtype=np.float32).tobytes()
+                       + np.ascontiguousarray(cb3_unit, dtype=np.float32).tobytes()).hexdigest()[:16],
+        sc4, float(sp4), sc3, float(sp3),
+    )
+    cached = _NESTED_TP_CACHE.get(key)
+    if cached is not None:
+        return cached[0].copy(), cached[1].copy()
+
+    tp4_raw = np.clip(np.rint((np.asarray(cb4_unit, dtype=np.float64) * float(sp4)) / sc4), -95, 95).astype(np.int8)
+    target3_i8 = (np.asarray(cb3_unit, dtype=np.float64) * (float(sp3) / sc3)).astype(np.float64)
+
+    used = np.zeros(4096, dtype=bool)
+    perm = np.empty(4096, dtype=np.int32)
+    tp4_f = tp4_raw.astype(np.float64)
+
+    for i in range(256):
+        diff = tp4_f - target3_i8[i]
+        sq = diff * diff
+        dist2 = ((sq[:, 0] + sq[:, 1]) + sq[:, 2]) + sq[:, 3]
+        dist2[used] = np.inf
+        best_k = int(np.argmin(dist2))
+        used[best_k] = True
+        perm[i] = best_k
+
+    perm[256:] = np.flatnonzero(~used)
+    tp_nested_i8 = np.ascontiguousarray(tp4_raw[perm])
+
+    tp_u32 = (tp_nested_i8.astype(np.int32) + int(PACK_BIAS)).astype(np.uint32)
+    tp_biased_u32 = np.ascontiguousarray(
+        tp_u32[:, 0]
+        | (tp_u32[:, 1] << 8)
+        | (tp_u32[:, 2] << 16)
+        | (tp_u32[:, 3] << 24),
+        dtype=np.uint32,
+    )
+    _NESTED_TP_CACHE[key] = (tp_nested_i8, tp_biased_u32)
+    return tp_nested_i8.copy(), tp_biased_u32.copy()
 
 
 def build_srdt_kernel(arch: str = ARCH, force: bool = False) -> Path:
@@ -83,14 +153,14 @@ def build_srdt_kernel(arch: str = ARCH, force: bool = False) -> Path:
 
 
 def load_srdt_lib(arch: str = ARCH) -> ctypes.CDLL:
-    """Load and bind the compiled ``srd_trellis.hip`` C ABI."""
+    """Load and bind the compiled ``srd_trellis.hip`` v3.1 C ABI."""
     so_path = build_srdt_kernel(arch=arch)
     key = str(so_path)
     if key in _LIB_CACHE:
         return _LIB_CACHE[key]
     lib = ctypes.CDLL(key)
     lib.srdt_encode_batch.argtypes = [
-        ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -109,7 +179,7 @@ def load_srdt_lib(arch: str = ARCH) -> ctypes.CDLL:
     lib.srdt_launch_gemv_3band_4b.restype = ctypes.c_int
 
     lib.srdt_launch_wmma_3band_4b.argtypes = [
-        ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -128,17 +198,17 @@ def load_srdt_lib(arch: str = ARCH) -> ctypes.CDLL:
     lib.srdt_launch_gemv_3band_3b.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.srdt_launch_gemv_3band_3b.restype = ctypes.c_int
 
     lib.srdt_launch_wmma_3band_3b.argtypes = [
-        ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.srdt_launch_wmma_3band_3b.restype = ctypes.c_int
@@ -146,7 +216,7 @@ def load_srdt_lib(arch: str = ARCH) -> ctypes.CDLL:
     lib.srdt_launch_unpack_3band_3b.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.srdt_launch_unpack_3band_3b.restype = ctypes.c_int
@@ -158,25 +228,21 @@ def load_srdt_lib(arch: str = ARCH) -> ctypes.CDLL:
 # ============================================================================
 # Pure CPU Bit-Exact Reference Decoders (matches srd_trellis.hip 0-ULP)
 # ============================================================================
-def _hash24_cpu(state: int, pos_salt: int) -> int:
-    h = (state ^ pos_salt) & 0xFFFFFF
-    h = (((h ^ (h >> 12)) & 0xFFFFFF) * 0x9E3779) & 0xFFFFFF
-    h = (((h ^ (h >> 11)) & 0xFFFFFF) * 0x85EBCD) & 0xFFFFFF
-    return h
+def _dither6x4_v31_cpu(st_raw: int, lane: int, q: int) -> int:
+    lane_salt = (lane * 0x9E3779) & 0xFFFFFF
+    u24 = (st_raw ^ lane_salt ^ SRDT_KSALTS[q]) & 0xFFFFFF
+    h1 = (u24 * 0x9E3779) & 0xFFFFFFFF
+    u2 = (h1 ^ (h1 >> 16)) & 0xFFFFFF
+    h2 = (u2 * 0x85EBCD) & 0xFFFFFFFF
+    return h2 & 0x3F3F3F3F
 
 
-def _swar_decode_quad_cpu(tp_biased_u32: int, h: int) -> Tuple[int, int, int, int]:
-    d = (
-        (h & 0x3F)
-        | (((h >> 6) & 0x3F) << 8)
-        | (((h >> 12) & 0x3F) << 16)
-        | (((h >> 18) & 0x3F) << 24)
-    )
-    w = ((tp_biased_u32 + d) & 0xFFFFFFFF) ^ 0x80808080
+def _swar_add_signed_quad_cpu(tp_biased_u32: int, d_u32: int) -> Tuple[int, int, int, int]:
+    w = ((tp_biased_u32 + d_u32) & 0xFFFFFFFF) ^ 0x80808080
     out = []
-    for i in range(4):
-        b = (w >> (8 * i)) & 0xFF
-        out.append(b - 256 if b >= 128 else b)
+    for j in range(4):
+        b = (w >> (8 * j)) & 0xFF
+        out.append(b - 256 if (b & 0x80) else b)
     return out[0], out[1], out[2], out[3]
 
 
@@ -187,12 +253,12 @@ def decode_srdt_reference_cpu(
     N: int,
     K: int,
 ) -> np.ndarray:
-    """Bit-exact CPU reference decoder for Wave32 32x32 Word-Major payloads.
+    """Bit-exact CPU reference decoder for Wave32 32x32 Word-Major v3.1 payloads.
 
     Args:
-        mode: ``3`` (srdt3b), ``4`` (srdt4b), or ``5`` (srdt5b-A).
+        mode: ``3`` (srdt3b, 16b Moore), ``4`` (srdt4b, 16b Moore), or ``5`` (srdt5b, 24b Mealy).
         payload: Word-Major ``[K/32, N, ...]`` numpy arrays matching GPU layout.
-        tp_biased_u32: ``[256]`` (mode=3) or ``[4096]`` (mode=4/5) uint32 biased table.
+        tp_biased_u32: Shared ``[4096]`` (or ``[256]`` prefix for mode=3) uint32 biased table.
         N, K: Matrix dimensions (multiples of 32).
 
     Returns:
@@ -212,25 +278,23 @@ def decode_srdt_reference_cpu(
                 st_arr = payload["s3_st"][w, r_base : r_base + 32].astype(np.uint32)
                 pv_arr = payload["s3_pv"][w, r_base : r_base + 32].astype(np.uint32)
                 for lane in range(32):
-                    hi = 0 if lane == 0 else int(st_arr[lane - 1])
+                    prev_lo = 0 if lane == 0 else int(st_arr[lane - 1])
                     lo = int(st_arr[lane])
+                    pair64 = (prev_lo << 32) | lo
                     px, py = int(pv_arr[lane, 0]), int(pv_arr[lane, 1])
-                    pos = (((lane << 3) + 1) * 0x85EBCD) & 0xFFFFFF
                     for q in range(8):
-                        hi = ((hi << 4) | (lo >> 28)) & 0xFFFFFFFF
-                        lo = (lo << 4) & 0xFFFFFFFF
+                        st16 = (pair64 >> (28 - 4 * q)) & 0xFFFF
                         p8 = ((px >> (q * 8)) & 0xFF) if q < 4 else ((py >> ((q - 4) * 8)) & 0xFF)
-                        h = _hash24_cpu(hi & 0xFFFF, pos)
-                        pos = (pos + 0x85EBCD) & 0xFFFFFF
-                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_decode_quad_cpu(int(tp_u32[p8]), h)
+                        d = _dither6x4_v31_cpu(st16, lane, q)
+                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_add_signed_quad_cpu(int(tp_u32[p8]), d)
             elif mode == 4:
                 u4_arr = payload["s4_u4"][w, r_base : r_base + 32].astype(np.uint32)
                 for lane in range(32):
-                    hi = 0 if lane == 0 else int(u4_arr[lane - 1, 0])
+                    prev_lo = 0 if lane == 0 else int(u4_arr[lane - 1, 0])
                     lo = int(u4_arr[lane, 0])
+                    pair64 = (prev_lo << 32) | lo
                     m0, m1, m2 = int(u4_arr[lane, 1]), int(u4_arr[lane, 2]), int(u4_arr[lane, 3])
-                    pos = (((lane << 3) + 1) * 0x85EBCD) & 0xFFFFFF
-                    p12s = [
+                    p12s = (
                         m0 & 0xFFF,
                         (m0 >> 12) & 0xFFF,
                         ((m0 >> 24) | (m1 << 8)) & 0xFFF,
@@ -239,33 +303,22 @@ def decode_srdt_reference_cpu(
                         ((m1 >> 28) | (m2 << 4)) & 0xFFF,
                         (m2 >> 8) & 0xFFF,
                         (m2 >> 20) & 0xFFF,
-                    ]
+                    )
                     for q in range(8):
-                        hi = ((hi << 4) | (lo >> 28)) & 0xFFFFFFFF
-                        lo = (lo << 4) & 0xFFFFFFFF
-                        h = _hash24_cpu(hi & 0xFFFF, pos)
-                        pos = (pos + 0x85EBCD) & 0xFFFFFF
-                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_decode_quad_cpu(int(tp_u32[p12s[q]]), h)
+                        st16 = (pair64 >> (28 - 4 * q)) & 0xFFFF
+                        d = _dither6x4_v31_cpu(st16, lane, q)
+                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_add_signed_quad_cpu(int(tp_u32[p12s[q]]), d)
             elif mode == 5:
                 st2_arr = payload["s5_st2"][w, r_base : r_base + 32].astype(np.uint32)
                 m0_arr = payload["s5_m0"][w, r_base : r_base + 32].astype(np.uint32)
                 m12_arr = payload["s5_m12"][w, r_base : r_base + 32].astype(np.uint32)
                 for lane in range(32):
-                    prev_u7 = 0 if lane == 0 else (int(st2_arr[lane - 1, 1]) & 0xFF)
+                    prev_sy = 0 if lane == 0 else int(st2_arr[lane - 1, 1])
                     sx, sy = int(st2_arr[lane, 0]), int(st2_arr[lane, 1])
+                    tri96 = (prev_sy << 64) | (sx << 32) | sy
                     m0 = int(m0_arr[lane])
                     m1, m2 = int(m12_arr[lane, 0]), int(m12_arr[lane, 1])
-                    sts = [
-                        ((prev_u7 << 8) | (sx >> 24)) & 0xFFFF,
-                        (sx >> 16) & 0xFFFF,
-                        (sx >> 8) & 0xFFFF,
-                        sx & 0xFFFF,
-                        (((sx & 0xFF) << 8) | (sy >> 24)) & 0xFFFF,
-                        (sy >> 16) & 0xFFFF,
-                        (sy >> 8) & 0xFFFF,
-                        sy & 0xFFFF,
-                    ]
-                    p12s = [
+                    p12s = (
                         m0 & 0xFFF,
                         (m0 >> 12) & 0xFFF,
                         ((m0 >> 24) | (m1 << 8)) & 0xFFF,
@@ -274,12 +327,11 @@ def decode_srdt_reference_cpu(
                         ((m1 >> 28) | (m2 << 4)) & 0xFFF,
                         (m2 >> 8) & 0xFFF,
                         (m2 >> 20) & 0xFFF,
-                    ]
-                    pos = (((lane << 3) + 1) * 0x85EBCD) & 0xFFFFFF
+                    )
                     for q in range(8):
-                        h = _hash24_cpu(sts[q], pos)
-                        pos = (pos + 0x85EBCD) & 0xFFFFFF
-                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_decode_quad_cpu(int(tp_u32[p12s[q]]), h)
+                        st24 = (tri96 >> (56 - 8 * q)) & 0xFFFFFF
+                        d = _dither6x4_v31_cpu(st24, lane, q)
+                        out[r_base + lane, w * 32 + q * 4 : w * 32 + q * 4 + 4] = _swar_add_signed_quad_cpu(int(tp_u32[p12s[q]]), d)
             else:
                 raise ValueError(f"Unsupported mode={mode}; expected 3, 4, or 5")
     return out
@@ -293,11 +345,12 @@ class SRDTCodecContext:
     mode: int
     device: torch.device
     k_grid: int
+    kb: int
     base_scale: float
-    tp_i8: np.ndarray
-    tp_biased_u32: np.ndarray
+    tp_i8: np.ndarray            # [4096, 4] shared nested int8 codebook (mode=3 uses [:256] prefix)
+    tp_biased_u32: np.ndarray    # [4096] shared nested biased uint32 codebook
     tp_i8x4_d: torch.Tensor
-    tp_biased_d: torch.Tensor
+    tp_biased_d: torch.Tensor    # [4096] int32 GPU buffer shared across mode=3, 4, 5
     grid_d: torch.Tensor
     axis_d: torch.Tensor
 
@@ -308,50 +361,66 @@ def build_srdt_context(
     *,
     cb4_unit: Optional[np.ndarray] = None,
     cb4_cache_path: Optional[str | Path] = None,
+    cb3_unit: Optional[np.ndarray] = None,
     scale: Optional[float] = None,
     sp: Optional[float] = None,
     k_grid: int = 2,
+    kb: Optional[int] = None,
 ) -> SRDTCodecContext:
-    """Build GPU LUT & codebook buffers for ``srdt3b`` (mode=3), ``srdt4b`` (4), or ``srdt5b-A`` (5)."""
+    """Build GPU LUT & unified nested ``Tp[4096]`` buffers for ``mode = 3, 4, 5``."""
+    if mode not in (3, 4, 5):
+        raise ValueError(f"Unknown mode={mode}; expected 3, 4, or 5")
     dev = torch.device(device)
+    sc4 = SRDT_SHARED_SCALE if scale is None else float(np.float16(scale))
+    sp4 = SRDT_SHARED_SP if sp is None else float(sp)
+    kb_eff = (16 if mode == 5 else 1) if kb is None else int(kb)
+
     with torch.cuda.device(dev):
+        if cb4_unit is None:
+            cpath = cb4_cache_path
+            if cpath is None and DEFAULT_CB4_UNIT_PATH.is_file():
+                cpath = DEFAULT_CB4_UNIT_PATH
+            if cpath is not None and Path(cpath).is_file():
+                cb4_unit = np.load(str(cpath))
+            else:
+                cb4_unit, _ = load_or_train_codebook(cpath, sc4, sp4, device=dev)
+        if cb3_unit is None:
+            cb3_unit = load_or_train_codebook_3b_i8("raw0")["cb_unit"]
+
+        tp_nested_i8, tp_biased_u32 = build_nested_shared_tp4096(
+            cb4_unit, cb3_unit, scale4=sc4, sp4=sp4, scale3=SRDT_3B_SCALE, sp3=SRDT_3B_SP,
+        )
+        tp_biased_d = torch.from_numpy(tp_biased_u32.view(np.int32)).to(dev).contiguous()
+
         if mode == 3:
-            cb3 = load_or_train_codebook_3b_i8("raw0")
-            tp_i8 = cb3["tp_i8"]
-            tp_biased = cb3["tp_biased_u32"]
-            tp_i8x4 = np.ascontiguousarray(tp_i8).view(np.uint32).reshape(256).copy()
-            grid_np, axis_np = build_srd3b_i8_grid_lut(tp_i8, k_grid=k_grid)
+            tp3_i8 = np.ascontiguousarray(tp_nested_i8[:256])
+            tp3_i8x4 = tp3_i8.view(np.uint32).reshape(256).copy()
+            grid_np, axis_np = build_srd3b_i8_grid_lut(tp3_i8, k_grid=k_grid)
             return SRDTCodecContext(
                 mode=3,
                 device=dev,
                 k_grid=k_grid,
-                base_scale=float(cb3["scale_fp16"]),
-                tp_i8=tp_i8,
-                tp_biased_u32=tp_biased,
-                tp_i8x4_d=torch.from_numpy(tp_i8x4.view(np.int32)).to(dev).contiguous(),
-                tp_biased_d=torch.from_numpy(tp_biased.view(np.int32)).to(dev).contiguous(),
+                kb=kb_eff,
+                base_scale=SRDT_3B_SCALE,
+                tp_i8=tp_nested_i8,
+                tp_biased_u32=tp_biased_u32,
+                tp_i8x4_d=torch.from_numpy(tp3_i8x4.view(np.int32)).to(dev).contiguous(),
+                tp_biased_d=tp_biased_d,
                 grid_d=torch.from_numpy(grid_np.view(np.int32)).to(dev).contiguous(),
                 axis_d=torch.from_numpy(axis_np).to(dev).contiguous(),
             )
-        if mode not in (4, 5):
-            raise ValueError(f"Unknown mode={mode}; expected 3, 4, or 5")
-        sc = SRDT_SHARED_SCALE if scale is None else float(np.float16(scale))
-        sp_v = SRDT_SHARED_SP if sp is None else float(sp)
-        if cb4_unit is None:
-            cb4_unit, tp_i8 = load_or_train_codebook(cb4_cache_path, sc, sp_v, device=dev)
-        else:
-            tp_i8 = quantize_codebook(cb4_unit, sc, sp_v)
-        tp_biased = pack_biased_tp_u32(tp_i8)
-        lut = build_srd_grid_lut(tp_i8, k_grid=k_grid, device=dev)
+
+        lut = build_srd_grid_lut(tp_nested_i8, k_grid=k_grid, device=dev)
         return SRDTCodecContext(
             mode=mode,
             device=dev,
             k_grid=k_grid,
-            base_scale=sc,
-            tp_i8=tp_i8,
-            tp_biased_u32=tp_biased,
+            kb=kb_eff,
+            base_scale=sc4,
+            tp_i8=tp_nested_i8,
+            tp_biased_u32=tp_biased_u32,
             tp_i8x4_d=lut["tp_i8x4"],
-            tp_biased_d=torch.from_numpy(tp_biased.view(np.int32)).to(dev).contiguous(),
+            tp_biased_d=tp_biased_d,
             grid_d=lut["grid_lut"],
             axis_d=lut["axis_lut"],
         )
@@ -364,29 +433,23 @@ def encode_srdt_matrix(
     *,
     lib: Optional[ctypes.CDLL] = None,
     pack_payload: bool = True,
-    batch_tiles: int = 64,
+    batch_tiles: Optional[int] = None,
+    kb: Optional[int] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
-    """Encode a normalized ``[N, K]`` matrix into Wave32 32x32 SRD-Trellis tiles.
-
-    Args:
-        W_unit: ``[N, K]`` FP32 tensor already divided by per-row ``scale`` (int8 units).
-        ctx: ``SRDTCodecContext`` for mode 3, 4, or 5.
-        pack_payload: If True, also return Word-Major ``[K/32, N, ...]`` packed GPU tensors.
-
-    Returns:
-        ``(W_i8, payload_wm)`` where ``W_i8`` is exact ``int8[N, K]``.
-    """
+    """Encode a normalized ``[N, K]`` matrix into Wave32 32x32 SRD-Trellis v3.1 tiles."""
     N, K = int(W_unit.shape[0]), int(W_unit.shape[1])
     if N % 32 != 0 or K % 32 != 0:
         raise ValueError(f"Expected N and K multiples of 32, got ({N}, {K})")
     lib = load_srdt_lib() if lib is None else lib
     dev = ctx.device
     mode = ctx.mode
+    kb_eff = ctx.kb if kb is None else int(kb)
     n_rg, n_cb = N // 32, K // 32
     B = n_rg * n_cb
-    B_chunk = min(B, batch_tiles)
-    n_mid = 256 if mode == 5 else 4096
+    default_cap = 32 if mode == 5 else 128
+    B_chunk = min(B, default_cap if batch_tiles is None else int(batch_tiles))
+    n_bp = 65536 if mode == 5 else 4096
 
     with torch.cuda.device(dev):
         st_ptr = int(stream.cuda_stream) if stream is not None else 0
@@ -396,7 +459,7 @@ def encode_srdt_matrix(
 
         cost0 = torch.empty((B_chunk, 65536), dtype=torch.int32, device=dev)
         cost1 = torch.empty((B_chunk, 65536), dtype=torch.int32, device=dev)
-        bp_all = torch.empty((256, B_chunk, n_mid), dtype=torch.uint8, device=dev)
+        bp_all = torch.empty((256, B_chunk, n_bp), dtype=torch.uint8, device=dev)
         out_i8x4 = torch.empty((B, 256), dtype=torch.int32, device=dev)
 
         p0_t = p1_t = None
@@ -416,6 +479,7 @@ def encode_srdt_matrix(
             rc = lib.srdt_encode_batch(
                 mode,
                 ctx.k_grid,
+                kb_eff,
                 x_q1[b0:b1].data_ptr(),
                 ctx.grid_d.data_ptr(),
                 ctx.axis_d.data_ptr(),
@@ -432,7 +496,7 @@ def encode_srdt_matrix(
                 st_ptr,
             )
             if rc != 0:
-                raise RuntimeError(f"srdt_encode_batch(mode={mode}) failed with rc={rc}")
+                raise RuntimeError(f"srdt_encode_batch(mode={mode}, kb={kb_eff}) failed with rc={rc}")
 
         W_i8 = out_i8x4.view(torch.int8).view(n_rg, n_cb, 32, 32).permute(0, 2, 1, 3).contiguous().view(N, K)
         if not pack_payload:
@@ -481,17 +545,15 @@ def quantize_matrix_srdt_ldlq(
     *,
     lib: Optional[ctypes.CDLL] = None,
     pack_payload: bool = False,
+    kb: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
-    """Quantize ``W_rot[N, K]`` with 32-col Block-LDLQ (or RTN if ``L_d is None``) using Wave32 SRD-Trellis.
-
-    Returns:
-        ``(W_hat_f32, row_scales_f32, payload_wm_or_None)``.
-    """
+    """Quantize ``W_rot[N, K]`` with 32-col Block-LDLQ (or RTN if ``L_d is None``) using Wave32 SRD-Trellis v3.1."""
     dev = ctx.device
     N, K = int(W_rot.shape[0]), int(W_rot.shape[1])
     if N % 32 != 0 or K % 32 != 0:
         raise ValueError(f"Expected N and K multiples of 32, got ({N}, {K})")
     lib = load_srdt_lib() if lib is None else lib
+    kb_eff = ctx.kb if kb is None else int(kb)
     K32 = K // 32
     n_rg = N // 32
 
@@ -499,15 +561,15 @@ def quantize_matrix_srdt_ldlq(
         W_loc = W_rot.to(device=dev, dtype=torch.float32)
         L_loc = L_d.to(device=dev, dtype=torch.float32) if L_d is not None else None
         w_rms = torch.sqrt(sum64_rows(W_loc.to(torch.float64) ** 2) / float(K)).to(device=dev, dtype=torch.float32).clamp_min(1e-8)
-        row_scales = (w_rms * ctx.base_scale).clamp_min(1e-7).to(torch.float16).to(torch.float32)
+        w_amax = W_loc.abs().amax(dim=1)
+        row_scales = torch.maximum(w_rms * ctx.base_scale, w_amax / 126.0).clamp_min(1e-7).to(torch.float16).to(torch.float32)
 
         if L_loc is None:
-            w_i8, pay = encode_srdt_matrix(W_loc / row_scales.unsqueeze(1), ctx, lib=lib, pack_payload=pack_payload)
+            w_i8, pay = encode_srdt_matrix(W_loc / row_scales.unsqueeze(1), ctx, lib=lib, pack_payload=pack_payload, kb=kb_eff)
             return w_i8.float() * row_scales.unsqueeze(1), row_scales, pay
 
         W_hat = torch.empty_like(W_loc)
         E_raw = torch.zeros_like(W_loc)
-        W_i8_all = torch.empty((N, K), dtype=torch.int8, device=dev) if pack_payload else None
         pay_chunks: Optional[Dict[str, list]] = None
         if pack_payload:
             if ctx.mode == 3:
@@ -517,11 +579,11 @@ def quantize_matrix_srdt_ldlq(
             else:
                 pay_chunks = {"s5_st2": [None] * K32, "s5_m0": [None] * K32, "s5_m12": [None] * K32}
 
-        B_chunk = min(n_rg, 64)
-        n_mid = 256 if ctx.mode == 5 else 4096
+        B_chunk = min(n_rg, 32 if ctx.mode == 5 else 128)
+        n_bp = 65536 if ctx.mode == 5 else 4096
         cost0 = torch.empty((B_chunk, 65536), dtype=torch.int32, device=dev)
         cost1 = torch.empty((B_chunk, 65536), dtype=torch.int32, device=dev)
-        bp_all = torch.empty((256, B_chunk, n_mid), dtype=torch.uint8, device=dev)
+        bp_all = torch.empty((256, B_chunk, n_bp), dtype=torch.uint8, device=dev)
         out_i8x4 = torch.empty((n_rg, 256), dtype=torch.int32, device=dev)
 
         p0_t = p1_t = None
@@ -542,7 +604,7 @@ def quantize_matrix_srdt_ldlq(
             for b0 in range(0, n_rg, B_chunk):
                 b1 = min(n_rg, b0 + B_chunk)
                 rc = lib.srdt_encode_batch(
-                    ctx.mode, ctx.k_grid,
+                    ctx.mode, ctx.k_grid, kb_eff,
                     x_q1[b0:b1].data_ptr(), ctx.grid_d.data_ptr(), ctx.axis_d.data_ptr(),
                     ctx.tp_i8x4_d.data_ptr(), ctx.tp_biased_d.data_ptr(),
                     cost0.data_ptr(), cost1.data_ptr(), bp_all.data_ptr(),
@@ -558,8 +620,6 @@ def quantize_matrix_srdt_ldlq(
             W_hat[:, c0:c1] = q_blk
             E_raw[:, c0:c1] = W_loc[:, c0:c1] - q_blk
             if pack_payload and pay_chunks is not None:
-                if W_i8_all is not None:
-                    W_i8_all[:, c0:c1] = q_i8
                 if ctx.mode == 3:
                     assert p0_t is not None and p1_t is not None
                     pay_chunks["s3_st"][bj] = p0_t.reshape(N).clone()
@@ -588,19 +648,15 @@ def srdt_3band_matmul_i8(
     band_sizes: Tuple[int, int, int],
     tp4_biased_d: torch.Tensor,
     *,
-    tp3_biased_d: Optional[torch.Tensor] = None,
+    tp3_biased_d: Optional[torch.Tensor] = None,  # unused in v3.1 (single shared tp4_biased_d)
+    row_sum_a_d: Optional[torch.Tensor] = None,
+    split_k: int = 1,
     scratch_i8x4: Optional[torch.Tensor] = None,
     lib: Optional[ctypes.CDLL] = None,
     force_route: Optional[str] = None,
 ) -> torch.Tensor:
-    """Exact integer ``C_i32[M, N] = A_i8[M, K] @ W_3band_i8[N, K]^T`` via optimal RDNA 4 route.
-
-    Args:
-        A_i8: ``int8[M, K]`` (or ``int8[K]`` for ``M=1``).
-        family: ``"4b"`` (Dense + srdt5b-A + srdt4b) or ``"3b"`` (Dense + srdt4b + srdt3b).
-        band_sizes: ``(n_dense, n_mid, n_base)``, each a multiple of 32.
-        force_route: Optional override (``"gemv"``, ``"wmma"``, ``"wmma128"``, ``"2step"``).
-    """
+    """Exact integer ``C_i32[M, N] = A_i8[M, K] @ W_3band_i8[N, K]^T`` via optimal RDNA 4 v3.1 route."""
+    del tp3_biased_d
     lib = load_srdt_lib() if lib is None else lib
     if A_i8.ndim == 1:
         A_i8 = A_i8.unsqueeze(0)
@@ -629,22 +685,22 @@ def srdt_3band_matmul_i8(
         assert M == 1, "gemv route requires M == 1"
         sc = torch.ones((N,), dtype=torch.float32, device=dev)
         y = torch.empty((N,), dtype=torch.float32, device=dev)
+        sk = max(1, int(split_k))
         if family == "4b":
             rc = lib.srdt_launch_gemv_3band_4b(
                 _ptr("den_lo"), _ptr("den_hi"),
                 _ptr("s5_st2"), _ptr("s5_m0"), _ptr("s5_m12"),
                 _ptr("s4_u4"), tp4_biased_d.data_ptr(), sc.data_ptr(),
                 A_c.view(torch.int32).data_ptr(), y.data_ptr(),
-                n0, n1, n2, K, 1, 0,
+                n0, n1, n2, K, sk, 0,
             )
         else:
-            assert tp3_biased_d is not None
             rc = lib.srdt_launch_gemv_3band_3b(
                 _ptr("den_lo"), _ptr("den_hi"),
                 _ptr("s4_u4"), _ptr("s3_st"), _ptr("s3_pv"),
-                tp4_biased_d.data_ptr(), tp3_biased_d.data_ptr(), sc.data_ptr(),
+                tp4_biased_d.data_ptr(), sc.data_ptr(),
                 A_c.view(torch.int32).data_ptr(), y.data_ptr(),
-                n0, n1, n2, K, 1, 0,
+                n0, n1, n2, K, sk, 0,
             )
         if rc != 0:
             raise RuntimeError(f"srdt gemv failed rc={rc}")
@@ -652,30 +708,30 @@ def srdt_3band_matmul_i8(
 
     if route in ("wmma", "wmma128"):
         C_i32 = torch.empty((M, N), dtype=torch.int32, device=dev)
+        rsum_ptr = int(row_sum_a_d.contiguous().data_ptr()) if row_sum_a_d is not None else 0
         if family == "4b":
             variant = 128 if route == "wmma128" else (1 if M <= 16 else (2 if M <= 64 else 4))
             rc = lib.srdt_launch_wmma_3band_4b(
-                variant, A_c.data_ptr(),
+                variant, A_c.data_ptr(), rsum_ptr,
                 _ptr("den_lo"), _ptr("den_hi"),
                 _ptr("s5_st2"), _ptr("s5_m0"), _ptr("s5_m12"),
                 _ptr("s4_u4"), tp4_biased_d.data_ptr(), C_i32.data_ptr(),
                 M, n0, n1, n2, K, 0,
             )
         else:
-            assert tp3_biased_d is not None
             mt = 1 if M <= 16 else (2 if M <= 64 else 4)
             rc = lib.srdt_launch_wmma_3band_3b(
-                mt, A_c.data_ptr(),
+                mt, A_c.data_ptr(), rsum_ptr,
                 _ptr("den_lo"), _ptr("den_hi"),
                 _ptr("s4_u4"), _ptr("s3_st"), _ptr("s3_pv"),
-                tp4_biased_d.data_ptr(), tp3_biased_d.data_ptr(), C_i32.data_ptr(),
+                tp4_biased_d.data_ptr(), C_i32.data_ptr(),
                 M, n0, n1, n2, K, 0,
             )
         if rc != 0:
             raise RuntimeError(f"srdt wmma failed rc={rc}")
         return C_i32
 
-    # 2-Step Unpack + torch._int_mm
+    # 2-Step Unpack (SIGNED_OUT=true) + torch._int_mm
     buf = scratch_i8x4 if scratch_i8x4 is not None else torch.empty((N, K // 4), dtype=torch.int32, device=dev)
     if family == "4b":
         rc = lib.srdt_launch_unpack_3band_4b(
@@ -685,11 +741,10 @@ def srdt_3band_matmul_i8(
             n0, n1, n2, K, 0,
         )
     else:
-        assert tp3_biased_d is not None
         rc = lib.srdt_launch_unpack_3band_3b(
             _ptr("den_lo"), _ptr("den_hi"),
             _ptr("s4_u4"), _ptr("s3_st"), _ptr("s3_pv"),
-            tp4_biased_d.data_ptr(), tp3_biased_d.data_ptr(), buf.data_ptr(),
+            tp4_biased_d.data_ptr(), buf.data_ptr(),
             n0, n1, n2, K, 0,
         )
     if rc != 0:

@@ -37,7 +37,7 @@ from srdt.numeric import sum64, sum64_rows
 
 def print_plan_summary(plan: Dict[str, Any]) -> None:
     print(
-        f"  target={plan['target_bpw']:.2f} bpw -> actual={plan['actual_bpw']:.4f} bpw | "
+        f"  target={plan['target_bpw']:.3f} bpw (no_3b={plan.get('no_3b', False)}) -> actual={plan['actual_bpw']:.5f} bpw | "
         f"proxy_loss={plan['proxy_loss']:.5f} | params={plan['total_params']/1e9:.3f}B",
         flush=True,
     )
@@ -49,35 +49,62 @@ def print_plan_summary(plan: Dict[str, Any]) -> None:
 def _quantize_h128_srdt4b_surrogate(
     w_bf16: torch.Tensor,
     H128: torch.Tensor,
+    H32: torch.Tensor,
     su_sign: torch.Tensor,
+    sv_sign: torch.Tensor,
     *,
-    step_sigma: float = 0.228,   # Uniform step 0.228 sigma -> exact 23.60 dB on N(0,1) matching srdt4b!
-    clip_q: float = 17.0,        # 17 * 0.228 = 3.88 sigma -> matches srdt4b Tp+dither max range (~3.9 sigma)!
+    t_eff: torch.Tensor | None = None,
+    sv_row_balance: bool = True,
+    step_sigma: float = 0.228,   # Uniform step 0.228 sigma -> exact 23.57 dB on N(0,1) matching srdt4b!
+    clip_q: float = 17.8,        # 17.8 * 0.228 = 4.06 sigma -> matches srdt4b Tp+dither max range (4.065 sigma)!
 ) -> tuple[torch.Tensor, float, float]:
-    """Fast (~5ms) H128-rotated 4b quantization surrogate capturing real per-layer outliers & kurtosis.
+    """Fast (~6ms) t_eff + H32 + sv_row_balance + H128 4b quantization surrogate capturing real v3.1 outliers & kurtosis.
 
     Returns ``(w_q_bf16, w_sqnr_db, rot_kurtosis)``.
     """
     N, K = int(w_bf16.shape[0]), int(w_bf16.shape[1])
     dev = w_bf16.device
     w_f = w_bf16.to(torch.float32)
-    # Right Hadamard-128 rotation with random sign flip (matches SRD-Trellis Phase 1!)
-    w_rot = torch.nn.functional.linear((w_f * su_sign.unsqueeze(0)).reshape(N, K // 128, 128), H128).reshape(N, K)
+    w_bal = (w_f / t_eff.unsqueeze(0)) if t_eff is not None else w_f
+
+    if sv_row_balance and N % 32 == 0:
+        r_rms = torch.sqrt(sum64_rows(w_bal.to(torch.float64) ** 2) / float(K)).to(dev, torch.float32).clamp_min(1e-8)
+        r_blk = r_rms.view(N // 32, 32)
+        r_med = r_blk.median(dim=1, keepdim=True).values.clamp_min(1e-8)
+        sv_mag = torch.clamp(r_blk / r_med, 0.25, 4.0).reshape(N)
+        sv_f32 = (sv_sign * sv_mag).to(torch.float16).to(torch.float32)
+    else:
+        sv_f32 = sv_sign
+
+    # Left H32 (after dividing by sv_f32) + Right H128 (matching quantize_muse_srdt_418.py v3.1!)
+    w_pre = (w_bal / sv_f32.unsqueeze(1)) * su_sign.unsqueeze(0)
+    if N % 32 == 0:
+        w_lh = torch.nn.functional.linear(w_pre.t().reshape(K, N // 32, 32), H32).reshape(K, N).t().contiguous()
+    else:
+        w_lh = w_pre
+    w_rot = torch.nn.functional.linear(w_lh.reshape(N, K // 128, 128), H128).reshape(N, K)
+
     rms = torch.sqrt(sum64_rows(w_rot.to(torch.float64) ** 2) / float(K)).to(dev, torch.float32).clamp_min(1e-8)
-    # Kurtosis of row-normalized rotated weights (Gaussian = 3.0)
     z = w_rot / rms.unsqueeze(1)
     kurt = float(sum64((z.double() ** 4).reshape(-1)) / float(N * K))
 
     s_row = (rms * step_sigma).clamp_min(1e-7)
     w_rot_q = torch.round(w_rot / s_row.unsqueeze(1)).clamp(-clip_q, clip_q) * s_row.unsqueeze(1)
 
-    sig = sum64(w_rot.double().pow(2))
-    err = sum64((w_rot.double() - w_rot_q.double()).pow(2))
-    w_sqnr = 10.0 * math.log10(max(sig, 1e-30) / max(err, 1e-30))
+    # Inverse H128 + Inverse H32 + sv_f32 / su_sign / t_eff restore (measures exact physical output W-SQNR!)
+    w_unh128 = torch.nn.functional.linear(w_rot_q.reshape(N, K // 128, 128), H128).reshape(N, K)
+    if N % 32 == 0:
+        w_unh32 = torch.nn.functional.linear(w_unh128.t().reshape(K, N // 32, 32), H32).reshape(K, N).t().contiguous()
+    else:
+        w_unh32 = w_unh128
+    w_q_f32 = (w_unh32 * sv_f32.unsqueeze(1)) * su_sign.unsqueeze(0)
+    if t_eff is not None:
+        w_q_f32 = w_q_f32 * t_eff.unsqueeze(0)
 
-    # Inverse H128 (H128 is symmetric orthonormal) + sign unflip
-    w_q = torch.nn.functional.linear(w_rot_q.reshape(N, K // 128, 128), H128).reshape(N, K) * su_sign.unsqueeze(0)
-    return w_q.to(w_bf16.dtype), w_sqnr, kurt
+    sig = sum64(w_f.double().pow(2))
+    err = sum64((w_f.double() - w_q_f32.double()).pow(2))
+    w_sqnr = 10.0 * math.log10(max(sig, 1e-30) / max(err, 1e-30))
+    return w_q_f32.to(w_bf16.dtype), w_sqnr, kurt
 
 
 @torch.no_grad()
@@ -85,7 +112,9 @@ def scan_all_layers_w4a8(
     model_path: str,
     eval_cache_path: str,
     *,
-    max_eval_docs: int = 8,
+    max_eval_docs: int = 12,
+    sv_row_balance: bool = True,
+    ref_layers_dir: str = "",
 ) -> List[Dict[str, Any]]:
     """Measure exact per-module delta_kld across ALL layers (L00..L51) with prefix hidden-state caching.
 
@@ -120,27 +149,54 @@ def scan_all_layers_w4a8(
         dmap["model.norm"] = n_gpus - 1
         dmap["lm_head"] = n_gpus - 1
         prefix = "model.layers"
-    for i in range(n_layers):
-        dmap[f"{prefix}.{i}"] = min(n_gpus - 1, i // layers_per_gpu)
+    if n_gpus == 4 and n_layers == 52:
+        _splits = [12, 26, 40, 52]
+        for i in range(n_layers):
+            g_idx = 0
+            while i >= _splits[g_idx]:
+                g_idx += 1
+            dmap[f"{prefix}.{i}"] = g_idx
+    else:
+        for i in range(n_layers):
+            dmap[f"{prefix}.{i}"] = min(n_gpus - 1, i // layers_per_gpu)
 
     cls = transformers.AutoModelForImageTextToText if is_vlm else transformers.AutoModelForCausalLM
     model = cls.from_pretrained(model_path, dtype=torch.bfloat16, device_map=dmap, low_cpu_mem_usage=True)
     model.eval()
+    if is_vlm and hasattr(model.model, "vision_tower"):
+        import gc
+        model.model.vision_tower = None
+        model.model.vision_adapter = None
+        model.model.vision_projection = None
+        gc.collect()
+        torch.cuda.empty_cache()
     lm = model.model.language_model if is_vlm else model.model
     layers = lm.layers
     layer_types = getattr(tcfg, "layer_types", ["full_attention"] * n_layers)
     layer_ropes = getattr(tcfg, "layer_rope_theta", [1.0] * n_layers)
 
-    eval_cache = torch.load(eval_cache_path, map_location="cpu", weights_only=False, mmap=True)
-    test_cached = eval_cache["test_cached"][:max_eval_docs]
+    from step3_muse_glimmer_scan import logsoftmax64_rows
+
+    assert "ood_final" not in str(eval_cache_path), "FORBIDDEN: never pass ood_final_teachers.pt to scan!"
+    eval_cache = torch.load(eval_cache_path, map_location="cpu", weights_only=False)
+    is_domains_schema = "domains" in eval_cache
+    if is_domains_schema:
+        seq_len_d = int(eval_cache["seq_len"])
+        tail_toks_d = int(eval_cache["tail_toks"])
+        raw_items = []
+        for dn, dlist in eval_cache["domains"].items():
+            for it in dlist:
+                raw_items.append((dn, it, seq_len_d, tail_toks_d))
+        if max_eval_docs > 0 and len(raw_items) > max_eval_docs:
+            raw_items = raw_items[:max_eval_docs]
+    else:
+        raw_items = [("legacy", it, int(it["T"]), int(it["tail_pos"])) for it in eval_cache["test_cached"][:max_eval_docs]]
     last_dev = torch.device(f"cuda:{n_gpus - 1}")
 
     # Precompute per-doc embeddings, masks, rotary embeddings on CPU (moved to GPU lazily per device)
     doc_states = []
-    for it in test_cached:
+    for dname, it, T, tp in raw_items:
         ids_d = it["ids"].to("cuda:0")
-        T = int(it["T"])
-        tp = int(it["tail_pos"])
         emb = lm.embed_tokens(ids_d)
         pos_ids = torch.arange(T, device=emb.device).unsqueeze(0)
         mkw = {"config": tcfg, "inputs_embeds": emb, "attention_mask": None, "cache": None, "position_ids": pos_ids}
@@ -150,10 +206,20 @@ def scan_all_layers_w4a8(
         }
         masks_cpu = {k: (v.detach().cpu() if v is not None else None) for k, v in masks_cpu.items()}
         pe = lm.rotary_emb(emb, pos_ids)
+        t_lp_cpu = t_p_cpu = None
+        if is_domains_schema:
+            t_lp_d = logsoftmax64_rows(it["teacher_logits_f32"].to(last_dev))
+            t_p_d = torch.exp(t_lp_d)
+            t_lp_cpu = t_lp_d.cpu()
+            t_p_cpu = t_p_d.cpu()
+            del t_lp_d, t_p_d
         doc_states.append({
+            "domain": dname,
             "h": emb.detach().cpu(),
             "T": T,
             "tp": tp,
+            "t_lp": t_lp_cpu,
+            "t_p": t_p_cpu,
             "pos_ids_by_dev": {g: pos_ids.detach().to(f"cuda:{g}") for g in range(n_gpus)},
             "pe_by_dev": {g: (pe[0].detach().to(f"cuda:{g}"), pe[1].detach().to(f"cuda:{g}")) for g in range(n_gpus)},
             "masks_by_dev": {
@@ -165,7 +231,6 @@ def scan_all_layers_w4a8(
 
     def eval_from_layer(start_layer: int) -> Dict[str, float]:
         kl_parts: List[float] = []
-        nll_parts: List[float] = []
         tot_cnt = 0
         tot_top1 = 0
         for ds in doc_states:
@@ -180,15 +245,22 @@ def scan_all_layers_w4a8(
                 m_in = ds["masks_by_dev"][lg][layer_types[li]]
                 pe_in = ds["pe_by_dev"][lg] if layer_ropes[li] else None
                 h = layers[li](h, attention_mask=m_in, position_embeddings=pe_in, position_ids=ds["pos_ids_by_dev"][lg], cache=None)
-            logits_full = apply_muse_lm_head(model, h.to(last_dev))[0]
             T, tp = ds["T"], ds["tp"]
-            logits = logits_full[T - tp - 1 : T - 1, :]
+            logits = apply_muse_lm_head(model, h[:, T - tp - 1 : T - 1, :].to(last_dev))[0]
             it = ds["it"]
-            m = eval_logits_ordered(logits, it["teacher_lp"], it["teacher_p"], it["teacher_top1"], it["targets"])
-            kl_parts.append(m["kl_sum"])
-            nll_parts.append(m["nll_sum"])
-            tot_cnt += m["count"]
-            tot_top1 += m["top1_hits"]
+            if is_domains_schema:
+                s_lp = logsoftmax64_rows(logits)
+                t_lp = ds["t_lp"].to(s_lp.device)
+                t_p = ds["t_p"].to(s_lp.device)
+                kl_parts.append(sum64(sum64_rows(t_p * (t_lp - s_lp))))
+                t_top1 = it["teacher_top1"].to(s_lp.device)
+                tot_top1 += int((s_lp.argmax(dim=-1) == t_top1).sum().item())
+                tot_cnt += int(t_top1.numel())
+            else:
+                m = eval_logits_ordered(logits, it["teacher_lp"], it["teacher_p"], it["teacher_top1"], it["targets"])
+                kl_parts.append(m["kl_sum"])
+                tot_cnt += m["count"]
+                tot_top1 += m["top1_hits"]
         return {
             "kld": sum64(torch.tensor(kl_parts, dtype=torch.float64)) / float(tot_cnt),
             "top1": tot_top1 / float(tot_cnt),
@@ -197,11 +269,28 @@ def scan_all_layers_w4a8(
 
     base_m = eval_from_layer(0)
     base_kld = float(base_m["kld"])
-    print(f"[scan] BF16 baseline ({len(doc_states)} docs, {base_m['count']} tok): kld={base_kld:.6f}, top1={100*base_m['top1']:.2f}%", flush=True)
+    print(
+        f"[scan] BF16 baseline ({len(doc_states)} docs, {base_m['count']} tok, sv_row_balance={sv_row_balance}): "
+        f"kld={base_kld:.6f}, top1={100*base_m['top1']:.2f}%",
+        flush=True,
+    )
 
     H128_by_dev = {g: sylvester_hadamard(128).to(device=f"cuda:{g}", dtype=torch.float32) for g in range(n_gpus)}
+    H32_by_dev = {g: sylvester_hadamard(32).to(device=f"cuda:{g}", dtype=torch.float32) for g in range(n_gpus)}
+    stream_map = {
+        "self_attn.q_proj": "attn_in",
+        "self_attn.k_proj": "attn_in",
+        "self_attn.v_proj": "attn_in",
+        "self_attn.gate_proj": "attn_in",
+        "self_attn.o_proj": "attn_out",
+        "mlp.gate_proj": "mlp_in",
+        "mlp.up_proj": "mlp_in",
+        "mlp.down_proj": "mlp_out",
+    }
     results: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
+
+    ref_dir_p = Path(ref_layers_dir) if ref_layers_dir else None
 
     for l_idx in range(n_layers):
         t_l0 = time.perf_counter()
@@ -209,18 +298,29 @@ def scan_all_layers_w4a8(
         lg = int(dmap[f"{prefix}.{l_idx}"])
         ltype = str(layer_types[l_idx])
         H128_d = H128_by_dev[lg]
+        H32_d = H32_by_dev[lg]
+        ref_lmods = None
+        if ref_dir_p is not None and (ref_dir_p / f"layer_{l_idx:02d}.pt").is_file():
+            ref_lmods = torch.load(ref_dir_p / f"layer_{l_idx:02d}.pt", map_location="cpu", weights_only=False)["modules"]
 
         for sub_name, mod in layer.named_modules():
             if not isinstance(mod, nn.Linear):
                 continue
             w_orig = mod.weight.data.clone()
-            K = int(w_orig.shape[1])
-            su_sign = make_sign_vector(K, 2026, f"L{l_idx}.{sub_name}:u").to(device=w_orig.device, dtype=torch.float32)
-            w_q, w_sqnr, kurt = _quantize_h128_srdt4b_surrogate(w_orig, H128_d, su_sign)
+            N, K = int(w_orig.shape[0]), int(w_orig.shape[1])
+            s_key = stream_map.get(sub_name, sub_name)
+            su_sign = make_sign_vector(K, 2026, f"L{l_idx}.{s_key}:u").to(device=w_orig.device, dtype=torch.float32)
+            sv_sign = make_sign_vector(N, 2026, f"L{l_idx}.{sub_name}:v").to(device=w_orig.device, dtype=torch.float32)
+            t_eff_d = None
+            if ref_lmods is not None and sub_name in ref_lmods:
+                t_eff_d = ref_lmods[sub_name]["su_fp16"].to(device=w_orig.device, dtype=torch.float32).abs().clamp_min(1e-6)
+            w_q, w_sqnr, kurt = _quantize_h128_srdt4b_surrogate(
+                w_orig, H128_d, H32_d, su_sign, sv_sign, t_eff=t_eff_d, sv_row_balance=sv_row_balance,
+            )
             mod.weight.data.copy_(w_q)
             m_pert = eval_from_layer(l_idx)
             mod.weight.data.copy_(w_orig)
-            del w_orig, w_q, su_sign
+            del w_orig, w_q, su_sign, sv_sign, t_eff_d
 
             dkld = max(float(m_pert["kld"]) - base_kld, 1e-9)
             n_params = int(mod.weight.numel())
@@ -237,6 +337,7 @@ def scan_all_layers_w4a8(
                 "rot_kurtosis": round(kurt, 3),
             }
             results.append(rec)
+        del ref_lmods
 
         # Advance prefix hidden states through exact BF16 layer l_idx!
         for ds in doc_states:
@@ -264,24 +365,36 @@ def main() -> None:
     ap.add_argument("--meta-json", type=str, default=None, help="Optional pass1_report.json for protected layer metadata")
     ap.add_argument("--scan-model", type=str, default=None, help="HF model dir for fresh full-layer W4A8 scan")
     ap.add_argument("--eval-cache", type=str, default=None, help="eval_teachers.pt for --scan-model")
-    ap.add_argument("--max-eval-docs", type=int, default=8)
-    ap.add_argument("--target-bpws", type=str, default="3.20,3.80,3.95,4.00,4.18")
+    ap.add_argument("--max-eval-docs", type=int, default=12)
+    ap.add_argument("--ref-layers-dir", type=str, default="", help="Optional quantized layers/ dir to inherit exact su_fp16 channel balancing during scan")
+    ap.add_argument("--target-bpws", type=str, default="3.20,3.80,3.95,4.00,4.175,4.18")
     ap.add_argument("--protect-kv-dense", action="store_true")
+    ap.add_argument("--no-3b", action="store_true", help="Pure 4b+ allocation: forbid 3b tiers and enforce o_proj >= srdt5b_2d")
+    ap.add_argument("--no-sv-row-balance", action="store_true", help="Disable H32 sv row RMS normalization during --scan-model")
     ap.add_argument("--out-dir", type=str, required=True)
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    use_sv_bal = not bool(args.no_sv_row_balance)
 
     if args.scan_model:
         if not args.eval_cache:
             ap.error("--eval-cache is required with --scan-model")
         sys.path.insert(0, str(ROOT / "scripts"))
-        raw_recs = scan_all_layers_w4a8(args.scan_model, args.eval_cache, max_eval_docs=args.max_eval_docs)
+        raw_recs = scan_all_layers_w4a8(
+            args.scan_model,
+            args.eval_cache,
+            max_eval_docs=args.max_eval_docs,
+            sv_row_balance=use_sv_bal,
+            ref_layers_dir=args.ref_layers_dir,
+        )
         scan_out = out_dir / "srdt_full_layer_scan.json"
         scan_out.write_text(
             json.dumps(
                 {
+                    "codec_version": "srdt_v3.1",
+                    "sv_row_balance": use_sv_bal,
                     "model": args.scan_model,
                     "n_modules": len(raw_recs),
                     "per_module_ranked": sorted(raw_recs, key=lambda x: -x["delta_kld"]),
@@ -305,11 +418,17 @@ def main() -> None:
         ap.error("Specify either --from-scan or --scan-model")
 
     bpws = [float(x.strip()) for x in args.target_bpws.split(",") if x.strip()]
-    print(f"\n=== SRD-Trellis Dynamic Bit Allocation ({len(mods)} modules) ===", flush=True)
+    print(f"\n=== SRD-Trellis v3.1 Dynamic Bit Allocation ({len(mods)} modules, no_3b={bool(args.no_3b)}) ===", flush=True)
     for bpw in bpws:
-        plan = allocate_srdt_bits(mods, target_bpw=bpw, protect_kv_dense=args.protect_kv_dense)
+        plan = allocate_srdt_bits(mods, target_bpw=bpw, protect_kv_dense=args.protect_kv_dense, no_3b=bool(args.no_3b))
         print_plan_summary(plan)
-        p_out = out_dir / f"srdt_plan_{bpw:.2f}bpw.json"
+        suffix = "_no3b_v1" if args.no_3b else ""
+        bpw_s = f"{bpw:.3f}".rstrip("0").rstrip(".")
+        if "." not in bpw_s:
+            bpw_s += ".00"
+        elif len(bpw_s.split(".")[1]) == 1:
+            bpw_s += "0"
+        p_out = out_dir / f"srdt_plan_{bpw_s}bpw{suffix}.json"
         p_out.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
 

@@ -20,15 +20,20 @@ __all__ = [
     "ENGRAM_FILENAME",
     "MTP_FILENAME",
     "SRD_FORMAT_VERSION",
+    "SRDT_V3_FORMAT_VERSION",
     "VISION_FILENAME",
+    "compute_srdt_v3_band_perm",
     "export_srd_safetensors",
     "is_engram_key",
     "is_mtp_key",
     "is_vision_key",
     "load_srd_safetensors",
+    "pack_srdt_v3_payload_bytes",
+    "srdt_v3_payload_byte_size",
 ]
 
 SRD_FORMAT_VERSION = "srd_v1"
+SRDT_V3_FORMAT_VERSION = "srdt_v3"
 ENGRAM_FILENAME = "engram.safetensors"
 MTP_FILENAME = "mtp.safetensors"
 VISION_FILENAME = "vision.safetensors"
@@ -817,3 +822,113 @@ def load_srd_safetensors(
             gc.collect()
 
     return model
+
+
+def srdt_v3_payload_byte_size(
+    k: int,
+    n_den: int,
+    n_mid: int,
+    n_base: int,
+    base_bits: int,
+) -> int:
+    """Exact byte length of the unified 16B-aligned Word-Major 3-band ``srdt_v3`` payload."""
+    if k <= 0 or (k % 32) != 0:
+        raise ValueError(f"srdt_v3 requires K > 0 multiple of 32, got {k}")
+    if base_bits not in (3, 4):
+        raise ValueError(f"srdt_v3 base_bits must be 3 or 4, got {base_bits}")
+    if n_den < 0 or n_mid < 0 or n_base < 0 or (n_den % 32) != 0 or (n_mid % 32) != 0 or (n_base % 32) != 0:
+        raise ValueError(f"srdt_v3 band row counts must be non-negative multiples of 32: {(n_den, n_mid, n_base)}")
+    n_words = k // 32
+    mid_bits = 5 if base_bits == 4 else 4
+    return n_words * (n_den * 32 + n_mid * (mid_bits * 4) + n_base * (base_bits * 4))
+
+
+def compute_srdt_v3_band_perm(
+    n_rows: int,
+    dense_shards: int,
+    n_den: int,
+    n_mid: int,
+    n_base: int,
+) -> np.ndarray:
+    """Return the H32-block-aligned permutation mapping contiguous band order to shard-interleaved order.
+
+    When ``dense_shards > 1`` and multiple bands are non-empty, ``quantize_3band_module_ldlq``
+    packs ``payload_wm`` contiguously by band ``[den_s0, den_s1, mid_s0, mid_s1, base_s0, base_s1]``
+    while keeping ``row_scales`` / ``sv`` in shard-interleaved order. Because every per-shard band
+    size is a multiple of 32, permuting intact 32-row H32 blocks commutes bit-exactly with ``H32``.
+    """
+    if n_den + n_mid + n_base != n_rows:
+        raise ValueError(f"Band sizes {(n_den, n_mid, n_base)} do not sum to N={n_rows}")
+    s_cnt = int(dense_shards)
+    if s_cnt <= 1 or (n_den % s_cnt) != 0 or (n_mid % s_cnt) != 0 or (n_base % s_cnt) != 0:
+        return np.arange(n_rows, dtype=np.int64)
+    shard_n = n_rows // s_cnt
+    nd_s = n_den // s_cnt
+    nm_s = n_mid // s_cnt
+    nb_s = n_base // s_cnt
+    den_rows: List[int] = []
+    mid_rows: List[int] = []
+    base_rows: List[int] = []
+    for s in range(s_cnt):
+        r0 = s * shard_n
+        if nd_s > 0:
+            den_rows.extend(range(r0, r0 + nd_s))
+        if nm_s > 0:
+            mid_rows.extend(range(r0 + nd_s, r0 + nd_s + nm_s))
+        if nb_s > 0:
+            base_rows.extend(range(r0 + nd_s + nm_s, r0 + shard_n))
+    return np.asarray(den_rows + mid_rows + base_rows, dtype=np.int64)
+
+
+def pack_srdt_v3_payload_bytes(
+    payload_wm: Mapping[str, torch.Tensor],
+    k: int,
+    n_den: int,
+    n_mid: int,
+    n_base: int,
+    base_bits: int,
+) -> torch.Tensor:
+    """Concatenate Word-Major 3-band tensors into one contiguous ``uint8`` buffer for ``srdt_v3``.
+
+    Exact sub-buffer order (every sub-buffer is 16-byte aligned since band counts are multiples of 32):
+      - Band 0 (Dense INT8, ``n_den > 0``): ``den_lo`` (``K/32 * n_den * 16`` B), ``den_hi`` (``K/32 * n_den * 16`` B)
+      - Band 1 (Mid Trellis, ``n_mid > 0``):
+          * ``base_bits == 4`` (5b mid): ``s5_st2`` (8 B/row/w), ``s5_m0`` (4 B/row/w), ``s5_m12`` (8 B/row/w)
+          * ``base_bits == 3`` (4b mid): ``s4_u4`` (16 B/row/w)
+      - Band 2 (Base Trellis, ``n_base > 0``):
+          * ``base_bits == 4`` (4b base): ``s4_u4`` (16 B/row/w)
+          * ``base_bits == 3`` (3b base): ``s3_st`` (4 B/row/w), ``s3_pv`` (8 B/row/w)
+    """
+    expected = srdt_v3_payload_byte_size(k, n_den, n_mid, n_base, base_bits)
+    n_words = k // 32
+    chunks: List[np.ndarray] = []
+
+    def _append(key: str, want_bytes: int) -> None:
+        if key not in payload_wm:
+            raise KeyError(f"Missing {key!r} in payload_wm (keys={sorted(payload_wm.keys())})")
+        arr = np.ascontiguousarray(payload_wm[key].detach().cpu().numpy()).view(np.uint8).reshape(-1)
+        if int(arr.size) != want_bytes:
+            raise ValueError(f"{key} byte size {arr.size} != expected {want_bytes}")
+        chunks.append(arr)
+
+    if n_den > 0:
+        _append("den_lo", n_words * n_den * 16)
+        _append("den_hi", n_words * n_den * 16)
+    if n_mid > 0:
+        if base_bits == 4:
+            _append("s5_st2", n_words * n_mid * 8)
+            _append("s5_m0", n_words * n_mid * 4)
+            _append("s5_m12", n_words * n_mid * 8)
+        else:
+            _append("s4_u4", n_words * n_mid * 16)
+    if n_base > 0:
+        if base_bits == 4:
+            _append("s4_u4", n_words * n_base * 16)
+        else:
+            _append("s3_st", n_words * n_base * 4)
+            _append("s3_pv", n_words * n_base * 8)
+
+    packed = np.concatenate(chunks, axis=0) if chunks else np.empty((0,), dtype=np.uint8)
+    if int(packed.size) != expected:
+        raise ValueError(f"Packed payload size {packed.size} != expected {expected}")
+    return torch.from_numpy(np.ascontiguousarray(packed))

@@ -14,6 +14,7 @@ plus full-sequence 65,280-token PPL.
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import math
@@ -335,18 +336,25 @@ def evaluate_model_on_ood(
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Unbiased 4-Domain OOD Head-to-Head Evaluation (PerToken A8, FP64 sum64)")
+    ap.add_argument("--srdt-dir", type=str, default=str(SRDT_DIR), help="SRD-Trellis run directory containing layers/ (and optional qad_best_params.pt)")
+    ap.add_argument("--ood-teachers", type=str, default="", help="Optional cached OOD teachers .pt (e.g. ood_final_teachers.pt) to skip BF16 teacher recompute")
+    ap.add_argument("--out-json", type=str, default="", help="Output JSON path (defaults to <srdt-dir>/ood_head_to_head.json)")
+    ap.add_argument("--skip-exl3", action="store_true", help="Skip EXL3 decoding/eval if comparing strictly against cached EXL3 metrics")
+    args = ap.parse_args()
+
+    srdt_dir = Path(args.srdt_dir)
+    out_json = Path(args.out_json) if args.out_json else (srdt_dir / "ood_head_to_head.json")
+
     t0 = time.perf_counter()
     n_gpus = min(4, torch.cuda.device_count())
     assert n_gpus == 4, f"Expected 4 discrete GPUs, got {n_gpus}"
-
-    tokenizer = transformers.AutoTokenizer.from_pretrained(str(MODEL_PATH))
-    domains = build_ood_datasets(tokenizer)
 
     cfg_hf = transformers.AutoConfig.from_pretrained(str(MODEL_PATH))
     n_layers = int(cfg_hf.text_config.num_hidden_layers)
     dmap = make_dmap(n_layers)
 
-    print("\n[1/4] Loading BF16 Muse-Glimmer-1.5-30B & computing exact OOD teachers...", flush=True)
+    print("\n[1/4] Loading BF16 Muse-Glimmer-1.5-30B skeleton on 4 GPUs...", flush=True)
     model = transformers.AutoModelForImageTextToText.from_pretrained(
         str(MODEL_PATH), dtype=torch.bfloat16, device_map=dmap, low_cpu_mem_usage=True,
     )
@@ -385,95 +393,148 @@ def main() -> None:
             "masks": {k: (v.to(dev) if v is not None else None) for k, v in masks_cpu.items()},
         }
 
-    teachers, bf16_stats = collect_bf16_teachers(model, dmap, domains, meta_by_dev)
+    if args.ood_teachers:
+        print(f"  Loading cached OOD teachers from {args.ood_teachers}...", flush=True)
+        ood_doc = torch.load(args.ood_teachers, map_location="cpu", weights_only=False)
+        teachers = ood_doc["domains"]
+        bf16_stats = ood_doc.get("bf16_stats", {})
+    else:
+        tokenizer = transformers.AutoTokenizer.from_pretrained(str(MODEL_PATH))
+        domains = build_ood_datasets(tokenizer)
+        teachers, bf16_stats = collect_bf16_teachers(model, dmap, domains, meta_by_dev)
+
+    # Snapshot original BF16 norm weights so EXL3 evaluation after QAD norm updates uses clean BF16 norms!
+    orig_norm_weights: Dict[str, torch.Tensor] = {}
+    for name, mod in lm.named_modules():
+        if "norm" in name.lower() and hasattr(mod, "weight") and isinstance(mod.weight, nn.Parameter):
+            orig_norm_weights[name] = mod.weight.detach().cpu().clone()
 
     H128_by_dev = {g: sylvester_hadamard(128).to(device=f"cuda:{g}", dtype=torch.float32) for g in range(n_gpus)}
     H32_by_dev = {g: sylvester_hadamard(32).to(device=f"cuda:{g}", dtype=torch.float32) for g in range(n_gpus)}
 
-    # [2/4] Load MuseGlimmer-1.5-SRDT-4.18bpw (1M PTQ) directly into model layers
-    print("\n[2/4] Loading MuseGlimmer-1.5-SRDT-4.18bpw (1M PTQ) & evaluating on 4 OOD domains...", flush=True)
+    # [2/4] Load SRD-Trellis checkpoint (plus qad_best_params.pt if present) directly into model layers
+    print(f"\n[2/4] Loading SRD-Trellis ({srdt_dir.name}) & evaluating PerToken A8 on 4 OOD domains...", flush=True)
+    qad_mods: Dict[Tuple[int, str], SRDTFrozenQADLinear] = {}
     for li in range(n_layers):
         lg = int(dmap[f"model.language_model.layers.{li}"])
         ldev = torch.device(f"cuda:{lg}")
-        lrec = torch.load(SRDT_DIR / "layers" / f"layer_{li:02d}.pt", map_location="cpu", weights_only=False)
+        lrec = torch.load(srdt_dir / "layers" / f"layer_{li:02d}.pt", map_location="cpu", weights_only=False)
         for m_name in ALL_MODS:
             md = lrec["modules"][m_name]
             qmod = SRDTFrozenQADLinear(
                 md["K"], md["N"], md["w_hat_i8"], md["row_scales"],
                 md["mu"], md["su_fp16"], md["sv"], md["mean_bias"], md["inv_perm"],
                 H128_by_dev[lg], H32_by_dev[lg], ldev,
+                use_whitening=not bool(md.get("no_whitening", True)),
+                two_pass_h128=bool(md.get("two_pass_h128", False)),
             )
             set_submodule(lm.layers[li], m_name, qmod)
+            qad_mods[(li, m_name)] = qmod
         del lrec
+
+    qad_best_path = srdt_dir / "qad_best_params.pt"
+    applied_qad_step = 0
+    if qad_best_path.is_file():
+        best_doc = torch.load(qad_best_path, map_location="cpu", weights_only=False)
+        applied_qad_step = int(best_doc.get("step", 0))
+        with torch.no_grad():
+            for key, st_m in best_doc.get("qad_params", {}).items():
+                qm = qad_mods[key]
+                qm.row_scale_delta.copy_(st_m["row_scale_delta"].to(qm.dev))
+                qm.sv_delta.copy_(st_m["sv_delta"].to(qm.dev))
+                if qm.use_whitening:
+                    qm.su_delta.copy_(st_m["su_delta"].to(qm.dev))
+                    qm.mean_bias.copy_(st_m["mean_bias"].to(qm.dev))
+            norm_w_map = best_doc.get("norm_weights", {})
+            for name, mod in lm.named_modules():
+                if name in norm_w_map and hasattr(mod, "weight"):
+                    mod.weight.data.copy_(norm_w_map[name].to(device=mod.weight.device, dtype=mod.weight.dtype))
+        print(f"  [SRDT] Loaded & applied qad_best_params.pt (best step={applied_qad_step})", flush=True)
+    del qad_mods
     for g in range(n_gpus):
         with torch.cuda.device(g):
             torch.cuda.empty_cache()
 
-    srdt_res = evaluate_model_on_ood("SRDT-4.18 (A8)", model, dmap, teachers, meta_by_dev)
+    srdt_res = evaluate_model_on_ood("SRDT (PerTok A8)", model, dmap, teachers, meta_by_dev)
 
-    # [3/4] Swap in EXL3-INT8-4bpw (Real A8) on 4 GPUs in parallel
-    print("\n[3/4] Decoding EXL3-INT8-4bpw & evaluating Real A8 on 4 OOD domains...", flush=True)
-    wm = json.loads((EXL3_MODEL_DIR / "model.safetensors.index.json").read_text())["weight_map"]
-    exl3_mods: List[EXL3INT8Linear] = []
+    # Restore original BF16 norm weights before EXL3 evaluation!
+    with torch.no_grad():
+        for name, mod in lm.named_modules():
+            if name in orig_norm_weights and hasattr(mod, "weight"):
+                mod.weight.data.copy_(orig_norm_weights[name].to(device=mod.weight.device, dtype=mod.weight.dtype))
+    del orig_norm_weights
 
-    def _load_exl3_gpu(gpu_id: int, layer_ids: List[int]) -> List[EXL3INT8Linear]:
-        dev = torch.device(f"cuda:{gpu_id}")
-        H128 = H128_by_dev[gpu_id]
-        loc: List[EXL3INT8Linear] = []
-        handles: Dict[str, Any] = {}
-        try:
-            def _get(k: str) -> torch.Tensor:
-                fn = wm[k]
-                h = handles.get(fn)
-                if h is None:
-                    h = safe_open(EXL3_MODEL_DIR / fn, framework="pt", device="cpu")
-                    handles[fn] = h
-                return h.get_tensor(k)
+    exl3_a8_res = None
+    exl3_a16_res = None
+    if not args.skip_exl3:
+        # [3/4] Swap in EXL3-INT8-4bpw (Real A8) on 4 GPUs in parallel
+        print("\n[3/4] Decoding EXL3-INT8-4bpw & evaluating Real A8 on 4 OOD domains...", flush=True)
+        wm = json.loads((EXL3_MODEL_DIR / "model.safetensors.index.json").read_text())["weight_map"]
+        exl3_mods: List[EXL3INT8Linear] = []
 
-            with torch.cuda.device(dev):
-                for li in layer_ids:
-                    for m_name in ALL_MODS:
-                        pref = f"model.language_model.layers.{li}.{m_name}"
-                        tr = _get(f"{pref}.trellis")
-                        suh = _get(f"{pref}.suh")
-                        svh = _get(f"{pref}.svh")
-                        mult = int(_get(f"{pref}.mul1").item())
-                        q_i8 = decode_exl3_int8_gpu(tr, dev, mult=mult)
-                        emod = EXL3INT8Linear(q_i8, suh, svh, H128, dev, use_a8=True)
-                        set_submodule(lm.layers[li], m_name, emod)
-                        loc.append(emod)
-                    torch.cuda.empty_cache()
-        finally:
-            handles.clear()
-        return loc
+        def _load_exl3_gpu(gpu_id: int, layer_ids: List[int]) -> List[EXL3INT8Linear]:
+            dev = torch.device(f"cuda:{gpu_id}")
+            H128 = H128_by_dev[gpu_id]
+            loc: List[EXL3INT8Linear] = []
+            handles: Dict[str, Any] = {}
+            try:
+                def _get(k: str) -> torch.Tensor:
+                    fn = wm[k]
+                    h = handles.get(fn)
+                    if h is None:
+                        h = safe_open(EXL3_MODEL_DIR / fn, framework="pt", device="cpu")
+                        handles[fn] = h
+                    return h.get_tensor(k)
 
-    layers_by_gpu: Dict[int, List[int]] = {g: [] for g in range(n_gpus)}
-    for li in range(n_layers):
-        layers_by_gpu[dmap[f"model.language_model.layers.{li}"]].append(li)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for fut in [pool.submit(_load_exl3_gpu, g, layers_by_gpu[g]) for g in range(n_gpus)]:
-            exl3_mods.extend(fut.result())
+                with torch.cuda.device(dev):
+                    for li in layer_ids:
+                        for m_name in ALL_MODS:
+                            pref = f"model.language_model.layers.{li}.{m_name}"
+                            tr = _get(f"{pref}.trellis")
+                            suh = _get(f"{pref}.suh")
+                            svh = _get(f"{pref}.svh")
+                            mult = int(_get(f"{pref}.mul1").item())
+                            q_i8 = decode_exl3_int8_gpu(tr, dev, mult=mult)
+                            emod = EXL3INT8Linear(q_i8, suh, svh, H128, dev, use_a8=True)
+                            set_submodule(lm.layers[li], m_name, emod)
+                            loc.append(emod)
+                        torch.cuda.empty_cache()
+            finally:
+                handles.clear()
+            return loc
 
-    exl3_a8_res = evaluate_model_on_ood("EXL3-4.18 (A8)", model, dmap, teachers, meta_by_dev)
+        layers_by_gpu: Dict[int, List[int]] = {g: [] for g in range(n_gpus)}
+        for li in range(n_layers):
+            layers_by_gpu[dmap[f"model.language_model.layers.{li}"]].append(li)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for fut in [pool.submit(_load_exl3_gpu, g, layers_by_gpu[g]) for g in range(n_gpus)]:
+                exl3_mods.extend(fut.result())
 
-    # [4/4] EXL3-INT8-4bpw W4A16 reference
-    print("\n[4/4] Evaluating EXL3-INT8-4bpw W4A16 (reference) on 4 OOD domains...", flush=True)
-    for em in exl3_mods:
-        em.use_a8 = False
-    exl3_a16_res = evaluate_model_on_ood("EXL3-4.18 (A16)", model, dmap, teachers, meta_by_dev)
+        exl3_a8_res = evaluate_model_on_ood("EXL3-4.18 (A8)", model, dmap, teachers, meta_by_dev)
 
-    out = {
+        # [4/4] EXL3-INT8-4bpw W4A16 reference
+        print("\n[4/4] Evaluating EXL3-INT8-4bpw W4A16 (reference) on 4 OOD domains...", flush=True)
+        for em in exl3_mods:
+            em.use_a8 = False
+        exl3_a16_res = evaluate_model_on_ood("EXL3-4.18 (A16)", model, dmap, teachers, meta_by_dev)
+
+    out: Dict[str, Any] = {
+        "srdt_dir": str(srdt_dir),
+        "applied_qad_step": applied_qad_step,
+        "a8_mode_srdt": "per_token",
         "n_seqs_per_domain": N_SEQS_PER_DOMAIN,
         "seq_len": SEQ_LEN,
         "tail_tokens_per_seq": TAIL_TOKS,
         "bf16": bf16_stats,
-        "srdt_418_1m_real_a8": srdt_res,
-        "exl3_418_real_a8": exl3_a8_res,
-        "exl3_418_w4a16": exl3_a16_res,
+        "srdt_real_a8": srdt_res,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
-    OUT_JSON.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print(f"\nSaved -> {OUT_JSON} ({out['elapsed_sec']}s)", flush=True)
+    if exl3_a8_res is not None:
+        out["exl3_418_real_a8"] = exl3_a8_res
+    if exl3_a16_res is not None:
+        out["exl3_418_w4a16"] = exl3_a16_res
+    out_json.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    print(f"\nSaved -> {out_json} ({out['elapsed_sec']}s)", flush=True)
 
 
 if __name__ == "__main__":

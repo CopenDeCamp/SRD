@@ -31,6 +31,7 @@ from srdt.numeric import sum64
 TIERS: Dict[str, Dict[str, Any]] = {
     "dense_i8":     {"tier": "dense_i8",     "family": "dense", "dense_frac": 1.0,  "mid_frac": 0.0,  "eff_bpw": 8.00},
     "srdt5b_2d":    {"tier": "srdt5b_2d",    "family": "4b",    "dense_frac": 0.02, "mid_frac": 0.98, "eff_bpw": 5.06},
+    "srdt5b":       {"tier": "srdt5b",       "family": "4b",    "dense_frac": 0.00, "mid_frac": 1.00, "eff_bpw": 5.00},
     "srdt4b_1d20m": {"tier": "srdt4b_1d20m", "family": "4b",    "dense_frac": 0.01, "mid_frac": 0.20, "eff_bpw": 4.24},
     "srdt4b_1d12m": {"tier": "srdt4b_1d12m", "family": "4b",    "dense_frac": 0.01, "mid_frac": 0.12, "eff_bpw": 4.16},
     "srdt4b_1d":    {"tier": "srdt4b_1d",    "family": "4b",    "dense_frac": 0.01, "mid_frac": 0.00, "eff_bpw": 4.04},
@@ -126,9 +127,9 @@ def audit_report(
                 weak_4b_mlp.append((h, -dk, rk, k, v))
 
         # 7) Safe donor pools (strictly excluding global Top-10 dKLD & never downgrading o_proj below 5b!)
-        if t == "srdt5b_2d" and m.startswith("mlp.") and h >= 36.0 and rk > 10:
+        if t in ("srdt5b_2d", "srdt5b") and m.startswith("mlp.") and h >= 36.0 and rk > 10:
             donor_mlps.append((dk, -h, rk, k, v))
-        if t == "srdt5b_2d" and m in ("self_attn.q_proj", "self_attn.gate_proj") and h >= 37.0 and dk <= 0.0020:
+        if t in ("srdt5b_2d", "srdt5b") and m in ("self_attn.q_proj", "self_attn.gate_proj") and h >= 37.0 and dk <= 0.0020:
             donor_qg.append((dk, -h, rk, k, v))
         if no_3b and t in ("srdt4b_1d20m", "srdt4b_1d12m") and m != "self_attn.o_proj" and h >= 35.0 and rk > 20:
             donor_4b_mid.append((dk, -h, rk, k, v))
