@@ -4,9 +4,9 @@ AMD RDNA4（`gfx1201` / Wave32）向け低ビット重み量子化方式 **SRD�
 
 ## ドキュメント
 
-- [`docs/srd.md`](docs/srd.md) — SRD（Seeded Residual Dither）VQ 概要・ドキュメント索引
+- [`docs/srd.md`](docs/srd.md) — SRD（Seeded Residual Dither）＆ SeededResidual-KV（SR-KV）概要・ドキュメント索引
 - [`docs/weight/`](docs/weight/) — 重み量子化コア仕様（[`srd_spec.md`](docs/weight/srd_spec.md)）・量子化手順（[`srd_process.md`](docs/weight/srd_process.md)）・計測記録（[`srd_benchmark.md`](docs/weight/srd_benchmark.md)）・残作業（[`srd_todo.md`](docs/weight/srd_todo.md)）
-- [`docs/kv/`](docs/kv/) — KV キャッシュ量子化仕様（[`srd_kv_spec.md`](docs/kv/srd_kv_spec.md)）・机上計測（[`srd_kv_benchmarks.md`](docs/kv/srd_kv_benchmarks.md)）・残作業（[`srd_kv_todo.md`](docs/kv/srd_kv_todo.md)）
+- [`docs/kv/`](docs/kv/) — KV キャッシュ量子化仕様（`SeededResidual-KV` / `SR-KV`：[`sr_kv_spec.md`](docs/kv/sr_kv_spec.md)）・机上計測（[`sr_kv_benchmarks.md`](docs/kv/sr_kv_benchmarks.md)）・残作業（[`sr_kv_todo.md`](docs/kv/sr_kv_todo.md)）
 - [`docs/old/`](docs/old/) — 過去 PoC・モデル別比較レポート（アーカイブ）
 
 ## ディレクトリ構成

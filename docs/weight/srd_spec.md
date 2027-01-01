@@ -244,4 +244,4 @@ $$
 - 量子化手順・動的ビット配分：[srd_process.md](./srd_process.md)
 - 計測・ベンチマーク記録：[srd_benchmark.md](./srd_benchmark.md)
 - 残作業・ロードマップ：[srd_todo.md](./srd_todo.md)
-- KV キャッシュ量子化仕様（`SRD-KV`）：[srd_kv_spec.md](../kv/srd_kv_spec.md)
+- KV キャッシュ量子化仕様（`SeededResidual-KV` / `SR-KV`）：[sr_kv_spec.md](../kv/sr_kv_spec.md)
