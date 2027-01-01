@@ -140,3 +140,33 @@ PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
      --ood-teachers research/results/ood_eval_cache/ood_final_teachers.pt \
      --out-json <PROD_DIR>/ood_final_head_to_head.json --skip-exl3
    ```
+
+---
+
+## Companion Procedure: DFlash2 Block Drafter Quantization (`~4.74 bpw` High-Acceptance Tier)
+
+When quantizing a **DFlash2 speculative block drafter** (e.g., `Muse-Glimmer-1.5-30B-assistant`, `block_size=16`), **never** use ultra-low bitrates (`2.5–3.0 bpw`): DFlash2 drafts all 16 tokens in a single `M=16` `wmma_kcoop` pass (`<15%` of round latency), so preserving `100%` of BF16 block acceptance is worth far more than shaving 0.7 GiB off a 1.67 GiB checkpoint.
+
+- **Standard High-Acceptance Tier Assignment (`~4.74 bpw`)**:
+  - `fc` (5-tap fusion) & `{attention,mlp}_conv.kernel_projection`: `srdt5b_2d` (1-pass `H128`)
+  - `self_attn.{k_proj,v_proj}`: `dense_i8`; `self_attn.q_proj`: `srdt5b` (all 3 share pure-sign `su` for 1-launch `wmma_kcoop_multi`)
+  - `self_attn.o_proj`: `srdt5b_2d` + `h128_2pass`
+  - `mlp.{gate_proj,up_proj}`: `srdt4b_1d50m` (shared pure-sign `su`, `dense_shards=2`); `mlp.down_proj`: `srdt4b_1d50m` + `h128_2pass`
+- **One-Command 4-GPU PTQ + 46/46 CPU Bit-Exact `srdt_v3` Export**:
+  ```bash
+  HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
+  PYTHONPATH=src python -u scripts/quantize_dflash2_srdt_v3.py \
+    --draft-model <BF16_DRAFTER_DIR> \
+    --target-model <BF16_TARGET_DIR> \
+    --cal-seqs 128 --kb-5b 8 --mlp-tier srdt4b_1d50m \
+    --work-dir <WORK_DIR> \
+    --out-dir models/srdt/<EXPORT_DRAFTER_NAME>
+  ```
+- **Verify on `shelf` (`>= 1,024` generated tokens under `flock /tmp/r9700.lock`)**:
+  ```bash
+  flock /tmp/r9700.lock env HIP_VISIBLE_DEVICES=0 ~/work/shelf/build/shelf-compute \
+    --model-dir models/srdt/<EXPORT_TARGET_NAME> \
+    --dflash2-model-dir models/srdt/<EXPORT_DRAFTER_NAME> \
+    --input-ids-file <PROMPT_PSKTOK> \
+    --max-new-tokens 1024 --max-seq-len 4096 --temperature 0 --device 0
+  ```

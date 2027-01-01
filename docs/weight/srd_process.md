@@ -128,3 +128,22 @@ PYTHONPATH=src python -u scripts/quantize_muse_srdt_418.py \
 
 - **Column-Parallel（`q / k / v / gate / up`）**：`dense_shards = TP`（Muse-30B `mlp.gate_proj / up_proj` は `dense_shards = 2`）でシャード独立ソートし、エクスポート時に `compute_srdt_v3_band_perm` で 32 行 `H32` ブロック単位のまま `[den | mid | base]` 連続配置へ並べ替える（`H32` と 0-ULP 可換）。
 - **Row-Parallel（`o_proj / down_proj`）**：`Wave32 32×32` タイルは K 軸 32 列ごとに独立するため、1-pass `H128` 時は任意 `K_shard % 128 == 0`（または `64`）で 1:1 分割可能。`h128_2pass` は現行 `TP=1` 全 `K` 混合が既定（70B+ `TP=2` 時は `K_shard` 内閉包モードで運用）。
+
+---
+
+## 4. DFlash2 Block Drafter の `SRDT-v3.2` 量子化手順（`~4.74 bpw` 高受理構成）
+
+DFlash2 Drafter（例：`Muse-Glimmer-1.5-30B-assistant`、5 層・2.77B）は `block_size = 16` トークンを **単一 `M=16` パス（1-Step `wmma_kcoop`）** で一括ドラフトするため、1 ラウンド時間に占める Drafter 比率は約 10〜15% に過ぎず、一方で受理長 $\tau$ のわずかな低下は `40 ms/round` の 30B Target Verify 回数を直撃する。したがって **`2.5 bpw` 等の極低ビット化は厳禁** であり、BF16 受理率を 100% 維持する **`~4.74 bpw` 純直交 `SRDT-v3.2` 構成** を標準とする：
+
+- **標準ティア配分**：`fc` (`K=33,280`) および `{attention,mlp}_conv.kernel_projection` = `srdt5b_2d`、`k_proj / v_proj` = `dense_i8`、`q_proj` = `srdt5b`、`o_proj` = `srdt5b_2d + h128_2pass`、`mlp.{gate,up,down}_proj` = `srdt4b_1d50m`（`down_proj` のみ `+ h128_2pass`）。
+- **融合用純符号 `su` 共有**：各層の `{q_proj, k_proj, v_proj}` および `{mlp.gate_proj, mlp.up_proj}` で `su_tag` を共有し、`shelf` `DFlash2Executor` の `wmma_kcoop_multi` 1 起動融合を有効化する。
+- **ワンコマンド量子化・46/46 CPU 0-ULP 検証エクスポート**（[`scripts/quantize_dflash2_srdt_v3.py`](../../scripts/quantize_dflash2_srdt_v3.py)）：
+  ```bash
+  HIP_VISIBLE_DEVICES=0,1,2,3 PYTORCH_HIP_ALLOC_CONF=max_split_size_mb:256 \
+  PYTHONPATH=src python -u scripts/quantize_dflash2_srdt_v3.py \
+    --draft-model models/meta-models/Muse-Glimmer-1.5-30B-assistant \
+    --target-model models/meta-models/Muse-Glimmer-1.5-30B \
+    --cal-seqs 128 --kb-5b 8 --mlp-tier srdt4b_1d50m \
+    --work-dir research/results/MuseGlimmer-1.5-assistant-SRDT-v3.2 \
+    --out-dir models/srdt/Muse-Glimmer-1.5-30B-assistant-SRDT-v3.2-4.74bpw
+  ```

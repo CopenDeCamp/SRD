@@ -134,8 +134,8 @@ $$
 | トークン数 `M` | 選択経路 | 実装要点 |
 |---|---|---|
 | **`M = 1〜4`**（Decode） | **`srdt_v3_decode_m1_kcoop_multi_kernel` / `kcoop_kernel`** | 1 CTA（8 Wave32）が 32 行 `H32` タイルを K 軸協調処理し、Wave 0 レジスタ内 `FWHT32`＋`sv`＋`row_perm` を融合書き出し（`0-ULP` 一致）。同一量子化入力を共有する `q/k/v/gate`（4 射影）および `mlp.gate/up`（2 射影）は Sandwich `srd_norm_rotate_quant_multi_kernel`＋単一 `multi` GEMV に束ねて起動（`tg = 35.24 tok/s`, EXL3 超え）。 |
-| **`M = 5〜8`** | `srdt_v3_gemv_3band_kernel` + エピローグ | 3-Band Split-K GEMV フォールバック。 |
-| **`M = 9〜127`**（小・中バッチ） | `srdt_v3_wmma_3band_kernel` (`MT=1/2/4`) | 4 命令 `v_permlanex16_b32` 転置による 1-Step 融合 `wmma_iu8`。 |
+| **`M = 5〜32`**（DFlash2 Verify / Draft 小バッチ） | **`srdt_v3_wmma_kcoop_multi_kernel` / `wmma_kcoop_kernel` (`MT=1/2`)** | 8 Wave32 が 32 行 `H32` タイルを K 軸協調 WMMA 処理し、`s_tp4` (`16 KiB` LDS) 再利用の K 集約＋レジスタ内 `FWHT32`＋`sv`＋`row_perm` を 1 カーネル融合。`tmp_accum` と 416 回の出力逆回転起動を全廃し、`QKVG`/`GateUp` 多重射影も 1 起動に束ねる（DFlash2 Target Verify `72.15 → 40.45 ms/rnd`）。 |
+| **`M = 33〜127`**（中バッチ） | `srdt_v3_wmma_3band_kernel` (`MT=2/4`) | 4 命令 `v_permlanex16_b32` 転置による 1-Step 融合 `wmma_iu8`。 |
 | **`M = 128`（または `wshuf` なし時）** | `srdt_v3_wmma_dual_lds_128x128_kernel` | Dual-LDS 1-Step 融合 `128×128` WMMA（奇数ストライド 9）。 |
 | **`M > 128`（本番 Prefill）** | **`srdt_v3_prefill_gemmd_kernel` / `splitk_kernel`** | L2/L3 キャッシュ常駐 Producer-Consumer 128 行ストリップ展開＋レジスタ内 `__shfl_xor` `H32` 逆回転融合＋次段 Norm/SwiGLU LDS での `row_perm` 吸収により `tmp_accum` と ~50 GB HBM 往復を全廃（`pp512 = 2,563.8 tok/s`, **`pp2048 = 3,003.8 tok/s`**）。 |
 
@@ -233,8 +233,9 @@ $$
 - [`src/srdt/allocator.py`](../../src/srdt/allocator.py) — 2 階層ラグランジュ動的ビット配分器（`v3.1/v3.2 + sv_row_balance` 曲線）
 - [`src/srdt/export.py`](../../src/srdt/export.py) / [`scripts/export_srdt_v3_muse.py`](../../scripts/export_srdt_v3_muse.py) — `srdt_v3` チェックポイントエクスポータ＋CPU ビット一致検証
 - [`scripts/quantize_muse_srdt_418.py`](../../scripts/quantize_muse_srdt_418.py) — 4-GPU 本番 PTQ（`--two-pass-h128 od`, `--sv-row-balance`, `--reuse-layers-dir`）＋クリーン 512K QAD
+- [`scripts/quantize_dflash2_srdt_v3.py`](../../scripts/quantize_dflash2_srdt_v3.py) — DFlash2 Block Drafter 用 4-GPU 本番 `SRDT-v3.2` PTQ（5-tap 実特徴捕捉・高速ブロック Cholesky・`--propagate-quant`・46/46 CPU 0-ULP 検証エクスポート）
 - [`tests/test_srdt_trellis.py`](../../tests/test_srdt_trellis.py) — `13 passed`（`h128_2pass` 直交性・Hessian 合同・FP16 LDS 精度・3-Band 全経路・TP=2・LDLQ・動的配分器）
-- `~/work/shelf`（`feat/srd_quant`）：`srd.hip`（`h128_2pass` バンク競合ゼロ 1-Launch LDS + `kcoop_multi` Decode + Sandwich `norm_rotate_quant_multi` + L2 常駐 `srdt_v3_prefill_gemmd`）・`direct_forward.hip`・`model_weights.cpp`（量子化モデル自動 `Int8W32 lm_head`）・`hf_manifest.cpp`・`weight_loader.cpp`・`test_srd_codec`・`test_srd_linear`
+- `~/work/shelf`（`feat/srd_quant`）：`srd.hip`（`h128_2pass` バンク競合ゼロ 1-Launch LDS + `kcoop_multi` Decode + **`wmma_kcoop` / `wmma_kcoop_multi` `M <= 32` DFlash2 Verify/Draft** + Sandwich `norm_rotate_quant_multi` + L2 常駐 `srdt_v3_prefill_gemmd`）・`drafter_linear.hip`・`dflash2/weights.cpp`・`dflash2/executor.hip`・`direct_forward.hip`・`model_weights.cpp`・`hf_manifest.cpp`・`weight_loader.cpp`・`test_srd_codec`・`test_srd_linear`
 
 ---
 

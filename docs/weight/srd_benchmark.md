@@ -59,6 +59,32 @@
   - **`Int8W32 lm_head` vs `BF16 lm_head` 直接比較**：GSM8K（SHA-256 `53491419...6a1be`）`KL = 7.11e-6`, **`Top-1 = 100.0%`**, **`Top-5 = 100.0%`**；HumanEval（SHA-256 `63c8f6ff...db5b3a`）`KL = 1.23e-5`, **`Top-1 = 100.0%`**, `Top-5 = 99.84%`（劣化実質ゼロで `-1.26 GB` VRAM・`+2.2 tok/s`）。
   - **対 公式 BF16 参照（`TP=4`）**：GSM8K で **`SRDT-v3.2: KL = 0.00727`** vs `EXL3-INT8: 0.00740`（`-1.7%` 優位）、HumanEval で **`SRDT-v3.2: KL = 0.10061` (`Top-1 92.19%`)** vs `EXL3-INT8: 0.12761` (`Top-1 91.41%`, **`-21.2%` 大勝**)。
 
+### 1.4 `shelf` DFlash2 投機デコード実機ベンチマーク（`SRDT-v3.2` Target + `SRDT-v3.2` Drafter `4.742 bpw`, 1× R9700, 1,024 tok AB/BA）
+
+- **DFlash2 Drafter 量子化成果物**：`models/srdt/Muse-Glimmer-1.5-30B-assistant-SRDT-v3.2-4.74bpw/`（[`dflash2_srdt_v32_report.json`](../../research/results/MuseGlimmer-1.5-assistant-SRDT-v3.2/dflash2_srdt_v32_report.json) / [`dflash2_r9700_bench.json`](../../research/results/MuseGlimmer-1.5-assistant-SRDT-v3.2/dflash2_r9700_bench.json)）
+  - **構成**：全 46 線形層（`2.67B` 重み）純直交 `SRDT-v3.2`（`fc`・`conv.kernel_projection`: `srdt5b_2d`、`k/v`: `dense_i8`、`q`: `srdt5b`、`o_proj`: `srdt5b_2d + h128_2pass`、`mlp`: `srdt4b_1d50m` + `down_proj` `h128_2pass`、`{q,k,v}` および `{gate,up}` 純符号 `su` 共有、`KB=8`）、平均 **`4.7418 bpw`**、46/46 モジュール CPU 0-ULP 復号検証 PASS。
+  - **未接触ホールドアウト E2E ドラフト特徴精度（6,144 tok）**：Backbone Output **`SQNR = 29.00 dB`**、**`Cosine = 0.999378`**。
+  - **Drafter 重みサイズ & VRAM 削減**：`srd_model.safetensors = 1.673 GiB`（BF16 `5.16 GiB` → **`1.67 GiB`、`-3.49 GiB` / `-67.6%`**、単一 R9700 の KV 予算が `8.74 GiB → 12.01 GiB` へ拡大）。
+  - **`M <= 32` K 協調融合 WMMA（`srdt_v3_wmma_kcoop` / `wmma_kcoop_multi`）**：Target `M=16` Verify 時間を **`72.15 ms/round → 40.45 ms/round`（`-43.9%`）** へ短縮し、永続メガカーネルなしで `EXL3-INT8` の `verify_megakernel`（`40.64〜41.43 ms/round`）を上回った。
+- **計測プロンプト（`--max-new-tokens 1024 --max-seq-len 4096 --temperature 0 --device 0`, `flock /tmp/r9700.lock` 排他）**：
+  - **P1 (`en_code_sys`, 200 tok)**：SHA-256 `ecc644849b447952fb2fe9fead18851d6704b4e242befeda206c22f0bcd3a0c8`
+  - **P2 (`ja_math_algo`, 251 tok)**：SHA-256 `a410cbbcf958a25ca658ae20e76583f7511c544446ca109c5aa81c8e20727703`
+
+| 条件（1× R9700, `1,024` tok 生成, AB/BA 平均） | Decode 速度 (`tok/s`) | ラウンド数 (`tok/round`) | Draft GPU (`ms/rnd`) | Verify GPU (`ms/rnd`) | Draft VRAM (`KV 予算`) | BF16 Drafter との 1,024 tok Greedy 一致 |
+|---|---:|---:|---:|---:|---:|---|
+| **P1 `kv=auto`: `SRDT-v3.2` + `SRDT-v3.2` Drafter** | **`80.99`** *(p50 `81.08`)* | **`258` (`3.965`)** | **`7.41`** | **`40.45`** | **`1.67 GiB`** (`12.01 GiB`) | **`1,024 / 1,024` 完全一致（受理劣化 `0.00%`）** |
+| P1 `kv=auto`: `SRDT-v3.2` + BF16 Drafter | `70.75` *(旧 `45.49`)* | `258` (`3.965`) | `13.00` | `40.96` | `5.16 GiB` (`8.74 GiB`) | *(基準: SHA `51a4e3150c`)* |
+| P1 `kv=auto`: `EXL3-INT8` + `EXL3-INT8` Drafter *(HeadScreen)* | `80.15` *(p50 `80.00`)* | `264` (`3.875`) | `6.67` | `40.64` | `1.48 GiB` (`11.89 GiB`) | 不一致 (`cddbc11b44` vs `6dfb7ffa1f`) |
+| P1 `kv=auto`: `EXL3-INT8` + BF16 Drafter | `60.42` *(p50 `60.57`)* | `304` (`3.365`) | `12.13` | `41.43` | `5.16 GiB` (`8.42 GiB`) | *(EXL3 基準: SHA `6dfb7ffa1f`)* |
+| **P2 `kv=auto` (日本語数理): `SRDT-v3.2` + `SRDT-v3.2` Drafter** | **`76.64`** | **`266` (`3.846`)** | **`7.46`** | **`41.76`** | **`1.67 GiB`** (`12.01 GiB`) | **`1,024 / 1,024` 完全一致（受理劣化 `0.00%`）** |
+| P2 `kv=auto`: `SRDT-v3.2` + BF16 Drafter | `67.44` | `266` (`3.846`) | `13.06` | `41.89` | `5.16 GiB` (`8.73 GiB`) | *(基準: SHA `8bdb9739a3`)* |
+| P2 `kv=auto`: `EXL3-INT8` + `EXL3-INT8` Drafter *(HeadScreen)* | `88.14` | `240` (`4.262`) | `6.62` | `40.78` | `1.48 GiB` (`11.89 GiB`) | 不一致 (`1e48bbd74a` vs `4a9e2b4870`) |
+| P2 `kv=auto`: `EXL3-INT8` + BF16 Drafter | `72.72` | `249` (`4.108`) | `12.92` | `41.38` | `5.16 GiB` (`8.42 GiB`) | *(EXL3 基準: SHA `4a9e2b4870`)* |
+| **P1 `kv=bf16`: `SRDT-v3.2` + `SRDT-v3.2` Drafter** | **`70.08`** | **`261` (`3.920`)** | **`7.43`** | **`47.49`** | **`1.67 GiB`** (`11.78 GiB`) | ラウンド数・受理率同一 (`3.920` vs `3.920`) |
+| P1 `kv=bf16`: `SRDT-v3.2` + BF16 Drafter | `61.82` *(旧 `42.04`)* | `261` (`3.920`) | `13.17` | `48.26` | `5.16 GiB` (`8.50 GiB`) | *(基準: SHA `3339cd3df2`)* |
+
+- **要点**：`SRDT-v3.2` Drafter（`4.742 bpw`）は、P1 英語・P2 日本語数理・P1 `kv=bf16` の全 3 条件で **BF16 Drafter とラウンド数・受理長が完全一致（劣化 `0.00%`、`kv=auto` では 1,024 トークン全 ID の SHA-256 まで 100% 一致）** しつつ、Draft GPU 時間を **`-43.0%`（`13.00 → 7.41 ms/rnd`、うち `~2.6 ms` は HeadScreen 近似なしの厳密全語彙 `Int8W32 lm_head` 読込で 5 層 Drafter 本体＋Selector は `~4.8 ms/rnd`）** に短縮し、非投機 AR（`35.24 tok/s`）比 **`2.30×`** の **`80.99 tok/s`** を達成した。
+
 ---
 
 ## 2. `SRD-Trellis` 単体精度・R9700 マイクロベンチマーク（v3.1/v3.2 ＆ v2 基準）

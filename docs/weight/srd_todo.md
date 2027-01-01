@@ -29,6 +29,8 @@
   - 1 層 12 起動だった Norm/ResAdd/1-pass Quant を 2 起動へ統合し、`q/k/v/gate`（272 CTA）および `mlp.gate/up`（1,248 CTA）を単一 Multi-GEMV へ束ねて KV 小行列尾波を解消（BF16 `lm_head` のまま `tg: 28.30 → 33.06 tok/s`, `+16.8%`）。
 - [x] **量子化 `Muse-Glimmer` チェックポイント向け `lm_head` 自動 `Int8W32` 圧縮（`store.is_quantized()`）**
   - GSM8K `KL = 7.11e-6` (`Top-1 100%`)・HumanEval `KL = 1.23e-5` (`Top-1 100%`)・Greedy 64 tok 完全一致を確認のうえ有効化。**`tg: 35.24 tok/s`**（EXL3 `33.72` 比 `+4.5%`）、Arena VRAM **`17.60 GB`**（`-1.26 GB`）。
+- [x] **DFlash2 Block Drafter `SRDT-v3.2` 対応（`4.7418 bpw`）＋ `M <= 32` K 協調融合 WMMA（`srdt_v3_wmma_kcoop` / `wmma_kcoop_multi`）**
+  - Target `M=16` Verify GPU 時間を `72.15 → 40.45 ms/rnd`（`-43.9%`、永続 MK なしで EXL3 `verify_megakernel` 超え）へ短縮。`Muse-Glimmer-1.5-30B-assistant-SRDT-v3.2-4.74bpw`（`1.673 GiB`, Draft VRAM `5.16 → 1.67 GiB`）は BF16 Drafter に対し **受理劣化 `0.00%`（1,024 tok 全 ID SHA-256 完全一致）** のまま Draft 時間を `-43.0%` 短縮し、単一 R9700 で **`80.99 tok/s`**（非投機 AR 比 **`2.30×`**）を達成。
 
 ### 2.2 他モデル展開・低ビット帯・フォーマット整備
 - [ ] **125B MoE（`TP=2`, `K_shard = 320`, `had_k = 64`）E2E 検証**
